@@ -284,7 +284,7 @@
       const sh = audit.security_headers || {};
       const secCount = Object.values(sh).filter(Boolean).length;
       const tlsDays = audit.tls && audit.tls.days_remaining != null ? audit.tls.days_remaining + "d" : "n/a";
-      document.getElementById("audit-checks").innerHTML =
+      document.getElementById("audit-checks").textContent =
         `HTTP ${audit.status_code} · TTFB ${audit.ttfb_ms}ms · TLS ${tlsDays} · Security Headers ${secCount}/6 · Broken Links ${(audit.broken_links || []).length}`;
     }
 
@@ -295,10 +295,14 @@
         const list = document.getElementById("turns-list");
         const turns = data.turns || [];
         if (!turns.length) {
-          list.innerHTML = '<span class="phone-note">No turns recorded yet.</span>';
+          list.textContent = "";
+          const empty = document.createElement("span");
+          empty.className = "phone-note";
+          empty.textContent = "No turns recorded yet.";
+          list.appendChild(empty);
           return;
         }
-        list.innerHTML = "";
+        list.textContent = "";
         for (const t of turns.slice().reverse()) {
           const item = document.createElement("div");
           item.className = "turn-item";
@@ -326,11 +330,23 @@
         const res = await fetch("/api/health");
         const h = await res.json();
         const c = h.components || {};
-        document.getElementById("health-box").innerHTML =
-          `<div>service: <strong>${h.ok ? "ok" : "down"}</strong> (${h.uptime_s}s)</div>` +
-          `<div>nebius: <strong>${c.nebius_configured ? "live" : "mock"}</strong> (${c.nebius_model})</div>` +
-          `<div>luxor: <strong>${c.luxor_configured ? "live VM" : "local fallback"}</strong></div>` +
-          `<div>linq: <strong>${c.linq_live_replies ? "live iMessage" : "webhook ready"}</strong></div>`;
+        const box = document.getElementById("health-box");
+        box.textContent = "";
+        const rows = [
+          ["service: ", h.ok ? "ok" : "down", ` (${h.uptime_s}s)`],
+          ["nebius: ", c.nebius_configured ? "live" : "mock", ` (${c.nebius_model})`],
+          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback", ""],
+          ["linq: ", c.linq_live_replies ? "live iMessage" : "webhook ready", ""],
+        ];
+        for (const [label, strongText, suffix] of rows) {
+          const div = document.createElement("div");
+          div.appendChild(document.createTextNode(label));
+          const strong = document.createElement("strong");
+          strong.textContent = strongText;
+          div.appendChild(strong);
+          if (suffix) div.appendChild(document.createTextNode(suffix));
+          box.appendChild(div);
+        }
       } catch (e) {}
     }
 

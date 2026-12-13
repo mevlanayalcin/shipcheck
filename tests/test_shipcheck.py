@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.0"
+    assert r_health.json()["version"] == "1.2.1"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -353,45 +353,54 @@ def test_probe_script_blocks_ssrf_redirects_and_pins_ip():
     # Slice the helper definitions before execution block (`parsed0 = urlparse(url)`)
     helper_src = PROBE_SCRIPT.split("parsed0 = urlparse(url)")[0]
     ns: dict = {"__name__": "probe_helpers"}
+    import socket as _socket
     import sys as _sys
     orig_argv = _sys.argv
+    orig_create_conn = _socket.create_connection
     _sys.argv = ["probe", base64.b64encode(b"https://example.com").decode("ascii")]
     try:
         exec(helper_src, ns)
+
+        from urllib.error import URLError
+        from urllib.request import Request
+
+        redir = ns["CountingRedirect"]()
+        redir2 = ns["CountingRedirect"]()
+        dummy_req = Request("https://example.com")
+        next_req = redir.redirect_request(dummy_req, None, 302, "Found", {}, "https://example.com/v2")
+        assert next_req is not None
+        assert redir.redirects == 1
+        assert redir2.redirects == 0
+
+        for hop in [
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/internal",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///etc/passwd",
+        ]:
+            with pytest.raises(URLError):
+                redir.redirect_request(dummy_req, None, 302, "Found", {}, hop)
+
+        # DNS rebinding / IP pinning: fake getaddrinfo returning a public IP first, then test private IP rejection
+        orig_getaddrinfo = ns["socket"].getaddrinfo
+        try:
+            ns["socket"].getaddrinfo = lambda host, port, **kw: [
+                (2, 1, 6, "", ("93.184.216.34", port)),
+            ]
+            assert ns["_resolve_and_pin"]("rebinding.example", 443) == "93.184.216.34"
+
+            ns["socket"].getaddrinfo = lambda host, port, **kw: [
+                (2, 1, 6, "", ("93.184.216.34", port)),
+                (2, 1, 6, "", ("169.254.169.254", port)),
+            ]
+            with pytest.raises(OSError):
+                ns["_resolve_and_pin"]("rebinding.example", 443)
+        finally:
+            ns["socket"].getaddrinfo = orig_getaddrinfo
     finally:
         _sys.argv = orig_argv
-
-    from urllib.error import URLError
-    from urllib.request import Request
-
-    redir = ns["CountingRedirect"]()
-    dummy_req = Request("https://example.com")
-    for hop in [
-        "http://127.0.0.1/admin",
-        "http://169.254.169.254/latest/meta-data",
-        "http://10.0.0.5/internal",
-        "http://[::ffff:127.0.0.1]/",
-        "file:///etc/passwd",
-    ]:
-        with pytest.raises(URLError):
-            redir.redirect_request(dummy_req, None, 302, "Found", {}, hop)
-
-    # DNS rebinding / IP pinning: fake getaddrinfo returning a public IP first, then test private IP rejection
-    orig_getaddrinfo = ns["socket"].getaddrinfo
-    try:
-        ns["socket"].getaddrinfo = lambda host, port, **kw: [
-            (2, 1, 6, "", ("93.184.216.34", port)),
-        ]
-        assert ns["_resolve_and_pin"]("rebinding.example", 443) == "93.184.216.34"
-
-        ns["socket"].getaddrinfo = lambda host, port, **kw: [
-            (2, 1, 6, "", ("93.184.216.34", port)),
-            (2, 1, 6, "", ("169.254.169.254", port)),
-        ]
-        with pytest.raises(OSError):
-            ns["_resolve_and_pin"]("rebinding.example", 443)
-    finally:
-        ns["socket"].getaddrinfo = orig_getaddrinfo
+        _socket.create_connection = orig_create_conn
 
 
 def test_rate_limiting_on_api_brain(tmp_path):
@@ -620,5 +629,146 @@ def test_ssrf_blocks_non_web_ports_and_nat64_6to4(tmp_path):
         r = client.post("/api/brain", json={"message": bad, "session_id": "sess_port_000001"})
         assert r.status_code == 200
         assert r.json()["intent"] == "invalid_url", f"Failed to block {bad}: {r.json()}"
+
+
+def test_non_ascii_webhook_signature_returns_401(tmp_path):
+    from app.linq import verify_standard_webhook
+
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    assert verify_standard_webhook(
+        {
+            "webhook-id": "wh_non_ascii_sig",
+            "webhook-timestamp": str(now),
+            "webhook-signature": "v1,café_sig_☃",
+        },
+        b'{"ok":true}',
+        cfg.linq_webhook_secret,
+        now=now,
+    ) is False
+
+    resp = client.post(
+        "/webhooks/linq",
+        content=b'{"ok":true}',
+        headers=[
+            (b"webhook-id", b"wh_non_ascii_sig"),
+            (b"webhook-timestamp", str(now).encode("ascii")),
+            (b"webhook-signature", b"v1,caf\xe9"),
+        ],
+    )
+    assert resp.status_code == 401
+
+
+def test_validly_signed_non_utf8_webhook_returns_400(tmp_path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    wh_id = "wh_signed_non_utf8"
+    bad_bytes = b"\xff\xfe\x00\x80"
+    key = base64.b64decode(cfg.linq_webhook_secret[6:])
+    signed = f"{wh_id}.{now}.".encode("utf-8") + bad_bytes
+    sig = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode("ascii")
+    resp = client.post(
+        "/webhooks/linq",
+        content=bad_bytes,
+        headers={
+            "webhook-id": wh_id,
+            "webhook-timestamp": str(now),
+            "webhook-signature": f"v1,{sig}",
+        },
+    )
+    assert resp.status_code == 400
+
+
+def test_compare_probe_exception_returns_compare_error(tmp_path):
+    def _flaky_probe(url: str) -> dict:
+        if "explode.example" in url:
+            raise RuntimeError("boom_compare_vm")
+        return _fake_probe(url)
+
+    app = create_app(_make_settings(tmp_path), probe_override=_flaky_probe)
+    client = TestClient(app)
+
+    r1 = client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "sess_cmp_err_001"})
+    assert r1.status_code == 200 and r1.json()["intent"] == "audit"
+
+    r2 = client.post("/api/brain", json={"message": "COMPARE https://explode.example.com", "session_id": "sess_cmp_err_001"})
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["intent"] == "compare_error"
+    assert "Compare sandbox error" in j2["reply"]
+
+
+def test_linq_live_reply_mocked_200(tmp_path, monkeypatch):
+    import httpx
+
+    posted = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            posted.append({"url": url, "json": kwargs.get("json")})
+            return FakeResp(200, {"id": "msg_out_200"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_live_in",
+        "direction": "inbound",
+        "chat": {"id": "chat_live_200", "is_group": False},
+        "sender_handle": {"handle": "+14155550144"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    resp = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_live_200", now, raw))
+    assert resp.status_code == 200
+    j = resp.json()
+    assert j["send"]["sent"] is True
+    assert j["send"]["status_code"] == 200
+    assert any("/chats/chat_live_200/messages" in p["url"] for p in posted)
+
+
+def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path):
+    from app.luxor_runner import LuxorSandboxRunner
+
+    assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="")).luxor_enabled is False
+    assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="lx_test_key")).luxor_enabled is True
+    assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="tk_test_key")).luxor_enabled is True
+
+    app_local = create_app(_make_settings(tmp_path, luxor_api_key=""), probe_override=_fake_probe)
+    r_local = TestClient(app_local).post("/api/brain", json={"message": "START", "session_id": "sess_copy_local1"})
+    assert "live URL probe" in r_local.json()["reply"]
+    assert "Luxor Linux VM sandbox" not in r_local.json()["reply"]
+
+    app_luxor = create_app(_make_settings(tmp_path, luxor_api_key="lx_live_token"), probe_override=_fake_probe)
+    r_luxor = TestClient(app_luxor).post("/api/brain", json={"message": "START", "session_id": "sess_copy_luxor1"})
+    assert "Luxor Linux VM sandbox" in r_luxor.json()["reply"]
+
 
 

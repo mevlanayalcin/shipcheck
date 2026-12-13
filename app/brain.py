@@ -79,6 +79,25 @@ class ShipCheckBrain:
         self.luxor = luxor
         self.nebius = nebius
 
+    def _runner_label(self) -> str:
+        return "Luxor Linux VM sandbox" if self.luxor.luxor_enabled else "live URL probe"
+
+    def _welcome_reply(self) -> str:
+        return (
+            f"ShipCheck ready. Text any live URL (e.g. merryshipmas.com or stripe.com) "
+            f"and I'll run a {self._runner_label()} audit in ~6s: status, TLS, security headers, SEO & broken links.\n"
+            "After an audit, reply FIX for copy-paste patches, HEADERS/SSL/LINKS for details, or COMPARE <url2>."
+        )
+
+    def _help_reply(self) -> str:
+        return (
+            "Commands:\n"
+            f"• <url> — {self._runner_label()} audit + 0-100 score\n"
+            "• FIX — Exact config/HTML patches for your last audited site\n"
+            "• COMPARE <url2> — Head-to-head comparison vs your last site\n"
+            "• HEADERS | SSL | LINKS — Deep dive on your last audit"
+        )
+
     async def handle_message(self, *, chat_id: str, message: str, channel: str = "web") -> dict[str, Any]:
         started = time.perf_counter()
         raw = message.strip()
@@ -114,14 +133,14 @@ class ShipCheckBrain:
 
     async def _dispatch(self, *, chat_id: str, raw: str) -> dict[str, Any]:
         if not raw:
-            return {"reply": WELCOME_REPLY, "audit": None, "sandbox": None, "nebius": None, "intent": "empty"}
+            return {"reply": self._welcome_reply(), "audit": None, "sandbox": None, "nebius": None, "intent": "empty"}
 
         upper = raw.upper()
         if upper in {"START", "HI", "HELLO", "HEY"}:
-            return {"reply": WELCOME_REPLY, "audit": None, "sandbox": None, "nebius": None, "intent": "start"}
+            return {"reply": self._welcome_reply(), "audit": None, "sandbox": None, "nebius": None, "intent": "start"}
 
         if upper in {"HELP", "?"}:
-            return {"reply": HELP_REPLY, "audit": None, "sandbox": None, "nebius": None, "intent": "help"}
+            return {"reply": self._help_reply(), "audit": None, "sandbox": None, "nebius": None, "intent": "help"}
 
         state = self.store.get_chat_state(chat_id)
         last_audit = state.get("last_audit")
@@ -147,7 +166,18 @@ class ShipCheckBrain:
             }
 
         try:
-            url = normalize_and_validate_url(candidate, resolve_dns=True)
+            url = await asyncio.wait_for(
+                asyncio.to_thread(normalize_and_validate_url, candidate, resolve_dns=True),
+                timeout=3.0,
+            )
+        except asyncio.TimeoutError:
+            return {
+                "reply": "Cannot audit that target: DNS lookup timed out. Send a public http(s) domain like stripe.com.",
+                "audit": None,
+                "sandbox": None,
+                "nebius": None,
+                "intent": "invalid_url",
+            }
         except ValueError as exc:
             return {
                 "reply": f"Cannot audit that target: {exc} Send a public http(s) domain like stripe.com.",
@@ -286,7 +316,18 @@ class ShipCheckBrain:
             }
 
         try:
-            url2 = normalize_and_validate_url(cand, resolve_dns=True)
+            url2 = await asyncio.wait_for(
+                asyncio.to_thread(normalize_and_validate_url, cand, resolve_dns=True),
+                timeout=3.0,
+            )
+        except asyncio.TimeoutError:
+            return {
+                "reply": f"Cannot compare {cand}: DNS lookup timed out.",
+                "audit": last_audit,
+                "sandbox": None,
+                "nebius": None,
+                "intent": "compare_invalid",
+            }
         except ValueError as exc:
             return {
                 "reply": f"Cannot compare {cand}: {exc}",
@@ -296,7 +337,16 @@ class ShipCheckBrain:
                 "intent": "compare_invalid",
             }
 
-        run2 = await self.luxor.audit(url2)
+        try:
+            run2 = await self.luxor.audit(url2)
+        except Exception as exc:
+            return {
+                "reply": f"Compare sandbox error for {url2}: {str(exc)[:140]}. Please retry.",
+                "audit": last_audit,
+                "sandbox": None,
+                "nebius": None,
+                "intent": "compare_error",
+            }
         audit2 = run2["audit"]
         sandbox2 = run2["sandbox"]
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import os
@@ -35,7 +36,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -195,9 +196,7 @@ def create_app(
         if not verify_standard_webhook(headers, raw_body, cfg.linq_webhook_secret):
             raise HTTPException(status_code=401, detail="Invalid Standard Webhooks signature")
 
-        webhook_id = headers.get("webhook-id", "").strip()
-        if not webhook_id:
-            raise HTTPException(status_code=400, detail="Missing webhook-id header")
+        webhook_id = headers["webhook-id"].strip()
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -228,6 +227,8 @@ def create_app(
                 message=inbound.text,
                 channel="linq",
             )
+            if store.is_opted_out(chat_key):
+                return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
             send_status = await send_reply(
                 cfg,
                 chat_id=inbound.chat_id,
@@ -249,7 +250,7 @@ def create_app(
                     "elapsed_ms": result.get("elapsed_ms"),
                 }
             )
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             store.release_webhook(webhook_id)
             raise
 

@@ -20,6 +20,7 @@ from urllib.request import Request, HTTPRedirectHandler, ProxyHandler, build_ope
 from urllib.error import HTTPError, URLError
 
 url = base64.b64decode(sys.argv[1]).decode("utf-8")
+user_agent = sys.argv[2] if len(sys.argv) > 2 else "ShipCheck-Probe/1.0"
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -166,7 +167,7 @@ if parsed0.hostname and is_bad_ip(parsed0.hostname):
 
 redir = CountingRedirect()
 opener = build_opener(ProxyHandler({}), redir)
-req = Request(url, headers={"User-Agent": "ShipCheck-Sandbox/1.0 (+https://merryshipmas.com)"})
+req = Request(url, headers={"User-Agent": user_agent})
 
 t0 = time.perf_counter()
 status_code = 0
@@ -270,8 +271,9 @@ for href in parser.links:
     if len(checked_links) >= 4:
         break
     try:
-        lreq = Request(abs_u, method="HEAD", headers={"User-Agent": "ShipCheck-Sandbox/1.0"})
-        with opener.open(lreq, timeout=2.0) as lr:
+        lreq = Request(abs_u, method="HEAD", headers={"User-Agent": user_agent})
+        link_opener = build_opener(ProxyHandler({}), CountingRedirect())
+        with link_opener.open(lreq, timeout=2.0) as lr:
             code = getattr(lr, "status", 200)
     except HTTPError as le:
         code = le.code
@@ -366,12 +368,16 @@ print(json.dumps({
 '''
 
 
-def _run_probe_locally(url: str, timeout_sec: float = 8.0) -> tuple[dict[str, Any], int, int]:
+def _run_probe_locally(
+    url: str,
+    timeout_sec: float = 8.0,
+    user_agent: str = "ShipCheck-Probe/1.0",
+) -> tuple[dict[str, Any], int, int]:
     """Execute PROBE_SCRIPT in a local subprocess (used when LUXOR_API_KEY is unset)."""
     b64_url = base64.b64encode(url.encode("utf-8")).decode("ascii")
     t0 = time.perf_counter()
     proc = subprocess.run(
-        [sys.executable, "-c", PROBE_SCRIPT, b64_url],
+        [sys.executable, "-c", PROBE_SCRIPT, b64_url, user_agent],
         capture_output=True,
         text=True,
         timeout=timeout_sec + 2,
@@ -434,7 +440,7 @@ class LuxorSandboxRunner:
     def _exec_in_luxor_sync(self, url: str) -> tuple[dict[str, Any], int, int, str]:
         b64_url = base64.b64encode(url.encode("utf-8")).decode("ascii")
         b64_script = base64.b64encode(PROBE_SCRIPT.encode("utf-8")).decode("ascii")
-        cmd = f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_script}'))\" {b64_url}"
+        cmd = f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_script}'))\" {b64_url} ShipCheck-Luxor/1.0"
 
         for attempt in range(2):
             sb = self._ensure_luxor_session_sync(force_recreate=(attempt == 1))

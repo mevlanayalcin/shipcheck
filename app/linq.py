@@ -62,14 +62,15 @@ def verify_standard_webhook(
         return False
 
     signed_content = f"{wh_id}.{wh_ts}.".encode("utf-8") + raw_body
-    expected_b64 = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest()).decode(
-        "ascii"
-    )
+    expected_bytes = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest())
 
     for token in wh_sig.split():
         if token.startswith("v1,"):
-            candidate = token[3:]
-            if hmac.compare_digest(expected_b64, candidate):
+            try:
+                candidate = token[3:].encode("ascii")
+            except UnicodeEncodeError:
+                return False
+            if hmac.compare_digest(expected_bytes, candidate):
                 return True
     return False
 
