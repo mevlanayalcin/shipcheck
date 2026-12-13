@@ -32,6 +32,7 @@ class NebiusClient:
         fallback_text: str,
         max_tokens: int = 600,
         temperature: float = 0.2,
+        timeout_override: float | None = None,
     ) -> dict[str, Any]:
         """Call Nebius Token Factory and return text + live {model, latencyMs, tokensPerSec} badge."""
         if not self._client or not self.settings.nebius_model_id:
@@ -49,6 +50,10 @@ class NebiusClient:
                 },
             }
 
+        req_timeout = self.settings.nebius_timeout_seconds
+        if timeout_override is not None:
+            req_timeout = max(0.5, min(req_timeout, timeout_override))
+
         started = time.perf_counter()
         try:
             completion = await asyncio.wait_for(
@@ -60,9 +65,10 @@ class NebiusClient:
                     ],
                     max_tokens=max_tokens,
                     temperature=temperature,
+                    timeout=req_timeout,
                     extra_body={"chat_template_kwargs": {"thinking": False}},
                 ),
-                timeout=self.settings.nebius_timeout_seconds + 0.5,
+                timeout=req_timeout + 0.2,
             )
             latency_ms = max(1, int((time.perf_counter() - started) * 1000))
             msg = completion.choices[0].message if completion.choices else None

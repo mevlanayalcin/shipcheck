@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.2"
+    assert r_health.json()["version"] == "1.2.3"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -457,7 +457,7 @@ def test_webhook_bad_json_does_not_burn_webhook_id(tmp_path):
     assert r_ok.status_code == 200
     assert r_ok.json()["intent"] == "start"
 
-    # Empty webhook-id rejected with 400
+    # Empty webhook-id rejected with 401 (Standard Webhooks check fails before parsing)
     no_id_hdrs = _sign_webhook(cfg.linq_webhook_secret, "", now, good_raw)
     assert client.post("/webhooks/linq", content=good_raw, headers=no_id_hdrs).status_code == 401
 
@@ -781,9 +781,22 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     home = client.get("/")
     assert home.status_code == 200
     body = home.text
-    for forbidden in ["Luxor Linux VM", "Real Linux sandbox", "isolated sandbox", "Luxor Sandbox Receipt"]:
+    forbidden_unconfigured = [
+        "Luxor Linux VM",
+        "Real Linux sandbox",
+        "isolated sandbox",
+        "Luxor Sandbox Receipt",
+        "Full sandbox audit",
+        "Executing sandbox check",
+        "vm_duration_ms:",
+        "iMessage Live Website",
+    ]
+    for forbidden in forbidden_unconfigured:
         assert forbidden not in body, f"Found unverified claim in UI: {forbidden}"
     assert "Probe Execution Receipt" in body
+    assert "probe_duration_ms:" in body
+    assert "Executing live URL probe" in body
+    assert "Audit Commands (Web Tester" in body
     assert "shared line" in body.lower()
     assert "Preview iMessage SMS Draft" in body
 
@@ -881,6 +894,51 @@ def test_webhook_rejects_non_object_json_and_handles_string_sender(tmp_path):
     )
     assert resp_ok.status_code == 200
     assert resp_ok.json()["intent"] == "start"
+
+
+def test_slow_nebius_respects_sla_budget_and_preserves_audit(tmp_path):
+    cfg = _make_settings(tmp_path, nebius_api_key="neb_test_budget", nebius_timeout_seconds=6.0)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    async def very_slow_create(**kwargs):
+        await asyncio.sleep(5.0)
+        raise AssertionError("Should have timed out under SLA budget")
+
+    app.state.nebius._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=very_slow_create))
+    )
+
+    # 1. Exhausted deadline short-circuits immediately without hitting Nebius
+    exhausted = asyncio.run(
+        app.state.brain._complete_within_budget(
+            deadline=time.monotonic() + 0.2,
+            system_prompt="s",
+            user_prompt="u",
+            fallback_text="DETERMINISTIC_OK",
+            max_tokens=200,
+        )
+    )
+    assert exhausted["text"] == "DETERMINISTIC_OK"
+    assert exhausted["telemetry"]["fallback"] is True
+    assert exhausted["telemetry"]["reason"] == "sla_budget_exhausted"
+
+    # 2. Slow Nebius under remaining budget times out cleanly, preserves audit, and returns deterministic summary
+    t0 = time.perf_counter()
+    res = asyncio.run(
+        app.state.brain._dispatch(
+            chat_id="web:sess_sla_budget_1",
+            raw="https://demo.example.com",
+            deadline=time.monotonic() + 1.1,
+        )
+    )
+    dt = time.perf_counter() - t0
+    assert dt < 2.2
+    assert res["intent"] == "audit"
+    assert res["audit"]["score"] == 69
+    assert res["nebius"]["fallback"] is True
+    saved = app.state.store.get_chat_state("web:sess_sla_budget_1")
+    assert saved["last_audit"]["final_url"] == "https://demo.example.com/"
+
 
 
 

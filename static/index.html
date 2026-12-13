@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__PAGE_TITLE__</title>
   <meta name="description" content="__META_DESC__" />
-  <meta property="og:title" content="ShipCheck — iMessage Live Website &amp; App Auditor" />
+  <meta property="og:title" content="__OG_TITLE__" />
   <meta property="og:description" content="__OG_DESC__" />
   <meta property="og:image" content="https://shipcheck.188-42-81-83.sslip.io/og.svg" />
   <style>
@@ -160,8 +160,8 @@
             <div class="badge-card" id="luxor-badge">
               <div class="badge-title">__RECEIPT_TITLE__</div>
               <div>provider: <span id="lx-prov">-</span></div>
-              <div>sandbox_id: <span id="lx-id">-</span></div>
-              <div>vm_duration_ms: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
+              <div>__SANDBOX_ID_LABEL__: <span id="lx-id">-</span></div>
+              <div>__DURATION_LABEL__: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
             </div>
           </div>
         </section>
@@ -191,10 +191,10 @@
         </section>
 
         <section class="card">
-          <h2>iMessage Commands</h2>
+          <h2>__COMMANDS_TITLE__</h2>
           <div class="phone-note">
             <div><strong>START</strong> — Onboarding &amp; quick guide</div>
-            <div><strong>&lt;url&gt;</strong> — Full sandbox audit + score</div>
+            <div><strong>&lt;url&gt;</strong> — __URL_CMD_DESC__</div>
             <div><strong>FIX</strong> — Copy-paste headers &amp; meta patches</div>
             <div><strong>COMPARE &lt;url2&gt;</strong> — Head-to-head comparison</div>
             <div><strong>HEADERS / SSL / LINKS</strong> — Deep dive</div>
@@ -228,7 +228,7 @@
       if (!msg) return;
       btn.disabled = true;
       btn.textContent = "Running...";
-      box.textContent = "Executing sandbox check + Nebius synthesis...";
+      box.textContent = "__RUNNER_BUSY_TEXT__";
       try {
         const res = await fetch("/api/brain", {
           method: "POST",

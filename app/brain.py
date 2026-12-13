@@ -114,13 +114,49 @@ class ShipCheckBrain:
             "• HEADERS | SSL | LINKS — Deep dive on your last audit"
         )
 
+    async def _complete_within_budget(
+        self,
+        *,
+        deadline: float,
+        system_prompt: str,
+        user_prompt: str,
+        fallback_text: str,
+        max_tokens: int,
+        temperature: float = 0.2,
+    ) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining < 0.75:
+            return {
+                "text": fallback_text,
+                "telemetry": {
+                    "model": self.settings.nebius_model_id or "unconfigured",
+                    "latencyMs": 0,
+                    "tokensPerSec": 0.0,
+                    "promptTokens": 0,
+                    "completionTokens": 0,
+                    "simulated": not bool(self.settings.nebius_api_key),
+                    "fallback": True,
+                    "reason": "sla_budget_exhausted",
+                },
+            }
+        return await self.nebius.complete(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            fallback_text=fallback_text,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_override=max(0.5, remaining - 0.5),
+        )
+
     async def handle_message(self, *, chat_id: str, message: str, channel: str = "web") -> dict[str, Any]:
         started = time.perf_counter()
         raw = message.strip()
+        sla_budget = 13.5
+        deadline = time.monotonic() + sla_budget
         try:
             result = await asyncio.wait_for(
-                self._dispatch(chat_id=chat_id, raw=raw),
-                timeout=14.0,
+                self._dispatch(chat_id=chat_id, raw=raw, deadline=deadline),
+                timeout=sla_budget + 0.5,
             )
         except asyncio.TimeoutError:
             result = {
@@ -147,7 +183,7 @@ class ShipCheckBrain:
         )
         return result
 
-    async def _dispatch(self, *, chat_id: str, raw: str) -> dict[str, Any]:
+    async def _dispatch(self, *, chat_id: str, raw: str, deadline: float) -> dict[str, Any]:
         if not raw:
             return {"reply": self._welcome_reply(), "audit": None, "sandbox": None, "nebius": None, "intent": "empty"}
 
@@ -162,14 +198,14 @@ class ShipCheckBrain:
         last_audit = state.get("last_audit")
 
         if upper == "FIX":
-            return await self._handle_fix(chat_id=chat_id, raw=raw, last_audit=last_audit)
+            return await self._handle_fix(chat_id=chat_id, raw=raw, last_audit=last_audit, deadline=deadline)
 
         if upper in {"HEADERS", "SSL", "TLS", "LINKS"}:
             return self._handle_detail(chat_id=chat_id, raw=raw, cmd=upper, last_audit=last_audit)
 
         if upper.startswith("COMPARE "):
             target = raw[8:].strip()
-            return await self._handle_compare(chat_id=chat_id, raw=raw, target=target, last_audit=last_audit)
+            return await self._handle_compare(chat_id=chat_id, raw=raw, target=target, last_audit=last_audit, deadline=deadline)
 
         candidate = extract_url_candidate(raw)
         if not candidate:
@@ -203,9 +239,9 @@ class ShipCheckBrain:
                 "intent": "invalid_url",
             }
 
-        return await self._handle_audit(chat_id=chat_id, raw=raw, url=url)
+        return await self._handle_audit(chat_id=chat_id, raw=raw, url=url, deadline=deadline)
 
-    async def _handle_audit(self, *, chat_id: str, raw: str, url: str) -> dict[str, Any]:
+    async def _handle_audit(self, *, chat_id: str, raw: str, url: str, deadline: float) -> dict[str, Any]:
         try:
             run = await self.luxor.audit(url)
         except Exception as exc:
@@ -242,7 +278,8 @@ class ShipCheckBrain:
             "broken_links": audit.get("broken_links"),
             "issues": audit.get("issues"),
         }
-        neb = await self.nebius.complete(
+        neb = await self._complete_within_budget(
+            deadline=deadline,
             system_prompt=(
                 "You are ShipCheck, a sharp iMessage website & app auditor. "
                 "Reply in 3 concise plain-text lines (no markdown headers or asterisks, under 420 chars total): "
@@ -265,7 +302,9 @@ class ShipCheckBrain:
             "intent": "audit",
         }
 
-    async def _handle_fix(self, *, chat_id: str, raw: str, last_audit: dict[str, Any] | None) -> dict[str, Any]:
+    async def _handle_fix(
+        self, *, chat_id: str, raw: str, last_audit: dict[str, Any] | None, deadline: float
+    ) -> dict[str, Any]:
         if not last_audit or not last_audit.get("ok"):
             return {
                 "reply": "No audited site in this thread yet. Text any URL first (e.g. merryshipmas.com).",
@@ -278,7 +317,8 @@ class ShipCheckBrain:
         fallback = _deterministic_fix_summary(last_audit)
         sec_headers = last_audit.get("security_headers") or {}
         missing_sec = [k for k, v in sec_headers.items() if not v]
-        neb = await self.nebius.complete(
+        neb = await self._complete_within_budget(
+            deadline=deadline,
             system_prompt=(
                 "You are ShipCheck. Give 2-3 ultra-concrete copy-paste fixes (exact HTTP headers, HTML meta tags, or Nginx/Caddy snippets) "
                 "ONLY for actual missing/broken items (never recommend headers that are false-absent / already true). "
@@ -315,6 +355,7 @@ class ShipCheckBrain:
         raw: str,
         target: str,
         last_audit: dict[str, Any] | None,
+        deadline: float,
     ) -> dict[str, Any]:
         if not last_audit or not last_audit.get("ok"):
             return {
@@ -391,7 +432,8 @@ class ShipCheckBrain:
             f"Compare: {last_audit.get('final_url')} ({s1}/100, {last_audit.get('ttfb_ms')}ms) "
             f"vs {audit2.get('final_url')} ({s2}/100, {audit2.get('ttfb_ms')}ms). Winner: {winner}."
         )
-        neb = await self.nebius.complete(
+        neb = await self._complete_within_budget(
+            deadline=deadline,
             system_prompt=(
                 "Compare these two live site audits in 3 short plain-text iMessage lines (<400 chars): "
                 "winner, score/TTFB delta, and 1 takeaway."

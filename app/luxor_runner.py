@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import subprocess
 import sys
 import time
@@ -376,11 +377,13 @@ def _run_probe_locally(
     """Execute PROBE_SCRIPT in a local subprocess (used when LUXOR_API_KEY is unset)."""
     b64_url = base64.b64encode(url.encode("utf-8")).decode("ascii")
     t0 = time.perf_counter()
+    safe_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"}
     proc = subprocess.run(
         [sys.executable, "-c", PROBE_SCRIPT, b64_url, user_agent],
         capture_output=True,
         text=True,
         timeout=timeout_sec + 2,
+        env=safe_env,
     )
     dur = max(1, int((time.perf_counter() - t0) * 1000))
     if proc.returncode != 0 or not proc.stdout.strip():

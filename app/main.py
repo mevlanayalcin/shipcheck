@@ -36,7 +36,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -127,6 +127,10 @@ def create_app(
             runner_desc = "inside a Luxor Agent Cloud Linux VM sandbox"
             receipt_title = "Luxor Sandbox Receipt"
             sandbox_pill = "Luxor Linux Sandbox (Live)"
+            sandbox_id_label = "sandbox_id"
+            duration_label = "vm_duration_ms"
+            runner_busy_text = "Executing Luxor sandbox check + Nebius synthesis..."
+            url_cmd_desc = "Full Luxor Linux sandbox audit + score"
         else:
             page_title = "ShipCheck — Instant Live Website & App Auditor"
             meta_desc = (
@@ -137,17 +141,25 @@ def create_app(
             runner_desc = "using a local subprocess URL & TLS probe (Luxor Cloud VM pending OAuth)"
             receipt_title = "Probe Execution Receipt"
             sandbox_pill = "Local URL Probe (Luxor Pending)"
+            sandbox_id_label = "runner_id"
+            duration_label = "probe_duration_ms"
+            runner_busy_text = "Executing live URL probe + Nebius synthesis..."
+            url_cmd_desc = "Full live URL/TLS/header/SEO probe + score"
 
         if cfg.linq_inbound_verified:
+            og_title = "ShipCheck — iMessage Live Website & App Auditor"
             linq_pill = "Linq iMessage (Live Verified)"
             sms_cta_text = "Text START on iMessage"
             linq_line_note = f"Line: {phone_display} (verified)"
+            commands_title = "iMessage & Web Commands"
         else:
+            og_title = "ShipCheck — Live Website & App Auditor (Web + Pending iMessage)"
             linq_pill = f"Linq Webhook Ready ({cfg.linq_line_mode.capitalize()} Line)"
             sms_cta_text = "Preview iMessage SMS Draft (Allowlist Required)"
             linq_line_note = (
                 f"Line: {phone_display} ({cfg.linq_line_mode} line — allowlist + physical SMS pending; use Web Tester below)"
             )
+            commands_title = "Audit Commands (Web Tester & Pending iMessage)"
 
         ujs_tag = (
             f'<script defer src="{html.escape(cfg.shipmas_ujs_src)}"></script>'
@@ -157,9 +169,15 @@ def create_app(
         rendered = (
             raw_html.replace("__PAGE_TITLE__", html.escape(page_title))
             .replace("__META_DESC__", html.escape(meta_desc))
+            .replace("__OG_TITLE__", html.escape(og_title))
             .replace("__OG_DESC__", html.escape(og_desc))
             .replace("__RUNNER_DESC__", html.escape(runner_desc))
             .replace("__RECEIPT_TITLE__", html.escape(receipt_title))
+            .replace("__SANDBOX_ID_LABEL__", html.escape(sandbox_id_label))
+            .replace("__DURATION_LABEL__", html.escape(duration_label))
+            .replace("__RUNNER_BUSY_TEXT__", html.escape(runner_busy_text))
+            .replace("__COMMANDS_TITLE__", html.escape(commands_title))
+            .replace("__URL_CMD_DESC__", html.escape(url_cmd_desc))
             .replace("__LINQ_PILL__", html.escape(linq_pill))
             .replace("__SMS_CTA_TEXT__", html.escape(sms_cta_text))
             .replace("__LINQ_LINE_NOTE__", html.escape(linq_line_note))
