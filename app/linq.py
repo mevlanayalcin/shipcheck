@@ -1,0 +1,182 @@
+"""Linq Partner API v3 integration & Standard Webhooks verification."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+_OPT_OUT_EXACT = {"STOP", "UNSUBSCRIBE", "OPTOUT", "CANCEL", "END", "QUIT"}
+
+
+@dataclass(frozen=True)
+class InboundMessage:
+    chat_id: str
+    sender_handle: str
+    text: str
+    message_id: str
+
+
+def verify_standard_webhook(
+    headers: dict[str, str],
+    raw_body: bytes,
+    secret: str,
+    *,
+    now: int | None = None,
+    tolerance_sec: int = 300,
+) -> bool:
+    """Verify Linq Standard Webhooks headers (whsec_ + 300s replay guard)."""
+    if not secret:
+        return False
+
+    norm_headers = {k.lower(): v for k, v in headers.items()}
+    wh_id = norm_headers.get("webhook-id", "").strip()
+    wh_ts = norm_headers.get("webhook-timestamp", "").strip()
+    wh_sig = norm_headers.get("webhook-signature", "").strip()
+    if not wh_id or not wh_ts or not wh_sig:
+        return False
+
+    try:
+        ts_int = int(wh_ts)
+    except ValueError:
+        return False
+
+    current = int(time.time()) if now is None else int(now)
+    if abs(current - ts_int) > tolerance_sec:
+        return False
+
+    raw_secret = secret[6:] if secret.startswith("whsec_") else secret
+    try:
+        key_bytes = base64.b64decode(raw_secret)
+    except Exception:
+        return False
+
+    signed_content = f"{wh_id}.{wh_ts}.{raw_body.decode('utf-8', errors='strict')}".encode("utf-8")
+    expected_b64 = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest()).decode(
+        "ascii"
+    )
+
+    for token in wh_sig.split():
+        if token.startswith("v1,"):
+            candidate = token[3:]
+            if hmac.compare_digest(expected_b64, candidate):
+                return True
+    return False
+
+
+def _is_opt_out(text: str) -> bool:
+    trimmed = text.strip()
+    if trimmed in _OPT_OUT_EXACT:
+        return True
+    compact = trimmed.lower().replace(" ", "").replace("-", "")
+    return compact == "optout"
+
+
+def _extract_parts_text(parts: list[dict[str, Any]] | None) -> str:
+    if not parts:
+        return ""
+    chunks = []
+    for p in parts:
+        if isinstance(p, dict) and p.get("type") == "text" and p.get("value"):
+            chunks.append(str(p["value"]))
+    return " ".join(chunks).strip()
+
+
+def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
+    """Parse Linq V2 (2026-02-03) or V1 webhook payloads, ignoring outbound echoes & opt-outs."""
+    event_type = payload.get("event_type") or payload.get("event") or ""
+    if event_type and event_type != "message.received":
+        return None
+
+    # V2 shape (direction, chat, sender_handle, parts at top level)
+    if "direction" in payload or "sender_handle" in payload:
+        if payload.get("direction") != "inbound":
+            return None
+        chat = payload.get("chat") or {}
+        chat_id = str(chat.get("id") or "")
+        sender = payload.get("sender_handle") or {}
+        sender_handle = str(sender.get("handle") or sender.get("value") or "")
+        text = _extract_parts_text(payload.get("parts")) or str(payload.get("text") or "")
+        msg_id = str(payload.get("id") or "")
+    else:
+        # V1 / nested data fallback
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        msg = data.get("message") if isinstance(data.get("message"), dict) else data
+        if msg.get("is_from_me") is True or data.get("is_from_me") is True:
+            return None
+        chat_id = str(data.get("chat_id") or (data.get("chat") or {}).get("id") or "")
+        sender_obj = data.get("sender_handle") or data.get("from") or ""
+        if isinstance(sender_obj, dict):
+            sender_handle = str(sender_obj.get("handle") or "")
+        else:
+            sender_handle = str(sender_obj)
+        text = _extract_parts_text(msg.get("parts")) or str(msg.get("text") or "")
+        msg_id = str(msg.get("id") or data.get("id") or "")
+
+    text = text.strip()
+    if not chat_id or not text or _is_opt_out(text):
+        return None
+
+    return InboundMessage(
+        chat_id=chat_id,
+        sender_handle=sender_handle,
+        text=text,
+        message_id=msg_id,
+    )
+
+
+async def send_typing_indicator(settings: Settings, chat_id: str) -> None:
+    if not settings.linq_api_key or not settings.linq_live_replies_enabled or not chat_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            await client.post(
+                f"{settings.linq_api_base_url}/chats/{chat_id}/typing",
+                headers={"Authorization": f"Bearer {settings.linq_api_key}"},
+            )
+    except Exception as exc:
+        logger.debug("Typing indicator failed: %s", exc)
+
+
+async def send_reply(
+    settings: Settings,
+    *,
+    chat_id: str,
+    to_handle: str,
+    text: str,
+) -> dict[str, Any]:
+    """Send reply via Linq Partner API v3 when LINQ_LIVE_REPLIES_ENABLED=true."""
+    if not settings.linq_live_replies_enabled:
+        return {"sent": False, "reason": "LINQ_LIVE_REPLIES_ENABLED=false"}
+    if not settings.linq_api_key:
+        return {"sent": False, "reason": "LINQ_API_KEY not configured"}
+
+    headers = {
+        "Authorization": f"Bearer {settings.linq_api_key}",
+        "Content-Type": "application/json",
+    }
+    body = {"message": {"parts": [{"type": "text", "value": text}]}}
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        if chat_id:
+            resp = await client.post(
+                f"{settings.linq_api_base_url}/chats/{chat_id}/messages",
+                headers=headers,
+                json=body,
+            )
+        else:
+            resp = await client.post(
+                f"{settings.linq_api_base_url}/messages",
+                headers=headers,
+                json={"to": [to_handle], **body},
+            )
+    return {"sent": resp.status_code < 400, "status_code": resp.status_code, "body": resp.text[:300]}

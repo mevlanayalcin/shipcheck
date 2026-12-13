@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ShipCheck — Text Any URL for an Instant Linux Sandbox Audit</title>
+  <meta name="description" content="Text any URL to ShipCheck over iMessage or test live below. Runs real HTTP, TLS, security header, SEO, and link checks inside a Luxor Linux VM Sandbox, summarized by Nebius open models." />
+  <meta property="og:title" content="ShipCheck — iMessage Live Website & App Auditor" />
+  <meta property="og:description" content="Text any URL. Real Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall." />
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #121826;
+      --card-2: #172033;
+      --border: #24304a;
+      --text: #e6edf7;
+      --muted: #93a4bf;
+      --accent: #3b82f6;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #162442 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 24px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.15rem; }
+    .dot { width: 10px; height: 10px; border-radius: 999px; background: var(--accent-2); box-shadow: 0 0 10px var(--accent-2); }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      font-family: var(--mono); font-size: 0.74rem; padding: 4px 10px; border-radius: 999px;
+      background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .hero {
+      background: linear-gradient(135deg, rgba(59,130,246,0.14), rgba(34,197,94,0.08));
+      border: 1px solid var(--border); border-radius: 18px; padding: 26px; margin-bottom: 22px;
+    }
+    h1 { margin: 0 0 8px; font-size: clamp(1.6rem, 3.2vw, 2.3rem); line-height: 1.15; }
+    .sub { color: var(--muted); margin: 0 0 18px; max-width: 68ch; font-size: 0.98rem; }
+    .cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px; padding: 12px 18px;
+      border-radius: 12px; font-weight: 600; text-decoration: none; cursor: pointer;
+      border: 1px solid transparent; font-size: 0.95rem; transition: transform .1s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-secondary { background: var(--card-2); color: var(--text); border-color: var(--border); }
+    .phone-note { font-family: var(--mono); font-size: 0.82rem; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 18px; }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 18px; margin-bottom: 18px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 1rem; letter-spacing: 0.01em; }
+    .input-row { display: flex; gap: 8px; margin-bottom: 10px; }
+    input[type="text"] {
+      flex: 1; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.95rem; font-family: var(--mono);
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .chip {
+      font-family: var(--mono); font-size: 0.75rem; padding: 5px 10px; border-radius: 8px;
+      background: var(--card-2); border: 1px solid var(--border); color: var(--text); cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); }
+    .reply-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; font-family: var(--mono); font-size: 0.85rem; white-space: pre-wrap;
+      min-height: 92px;
+    }
+    .badges { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+    @media (max-width: 540px) { .badges { grid-template-columns: 1fr; } }
+    .badge-card {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-family: var(--mono); font-size: 0.75rem;
+    }
+    .badge-title { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; margin-bottom: 4px; }
+    .kv { display: flex; justify-content: space-between; gap: 8px; }
+    .score-big {
+      font-size: 2rem; font-weight: 800; font-family: var(--mono);
+      color: var(--accent-2); line-height: 1;
+    }
+    .turn-item {
+      border-top: 1px solid var(--border); padding: 10px 0; font-size: 0.83rem;
+    }
+    .turn-item:first-child { border-top: none; padding-top: 0; }
+    .turn-meta { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); margin-bottom: 4px; }
+    .turn-user { color: #93c5fd; font-family: var(--mono); margin-bottom: 4px; }
+    .turn-bot { color: var(--text); white-space: pre-wrap; }
+    .status-ok { color: var(--accent-2); }
+    .status-sim { color: var(--warn); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand"><span class="dot"></span> ShipCheck</div>
+      <div class="pills">
+        <span class="pill">Linq iMessage</span>
+        <span class="pill">Luxor Linux Sandbox</span>
+        <span class="pill">Nebius: __NEBIUS_MODEL__</span>
+      </div>
+    </div>
+
+    <section class="hero">
+      <h1>Text any URL. Get a real Linux sandbox audit &amp; exact fixes in ~8s.</h1>
+      <p class="sub">
+        Built for builders shipping fast: ShipCheck opens an isolated Luxor Linux VM to inspect HTTP status, TTFB,
+        TLS certificate expiry, 6 security headers, mobile/OG meta, and broken links—then distills exact patches
+        via Nebius Token Factory straight inside iMessage or below with zero login wall.
+      </p>
+      <div class="cta-row">
+        <a id="sms-cta" class="btn btn-primary" href="__SMS_HREF__">Text START on iMessage</a>
+        <button class="btn btn-secondary" type="button" onclick="runSample('https://merryshipmas.com')">Try Sample Audit</button>
+        <span class="phone-note">Line: <strong id="linq-phone">__LINQ_PHONE__</strong></span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <div>
+        <section class="card">
+          <h2>Web Brain Tester (<code>POST /api/brain</code>)</h2>
+          <form onsubmit="submitBrain(event)">
+            <div class="input-row">
+              <input id="msg-input" type="text" value="https://merryshipmas.com" placeholder="Enter URL or command (FIX, HEADERS, SSL, COMPARE stripe.com)" />
+              <button class="btn btn-primary" type="submit" id="send-btn">Run</button>
+            </div>
+          </form>
+          <div class="chips">
+            <button class="chip" type="button" onclick="runSample('https://merryshipmas.com')">merryshipmas.com</button>
+            <button class="chip" type="button" onclick="runSample('https://stripe.com')">stripe.com</button>
+            <button class="chip" type="button" onclick="runSample('FIX')">FIX</button>
+            <button class="chip" type="button" onclick="runSample('HEADERS')">HEADERS</button>
+            <button class="chip" type="button" onclick="runSample('SSL')">SSL</button>
+            <button class="chip" type="button" onclick="runSample('COMPARE https://news.ycombinator.com')">COMPARE HN</button>
+          </div>
+          <div id="reply-box" class="reply-box">Click Run or any sample above to inspect a live site audit...</div>
+
+          <div class="badges">
+            <div class="badge-card" id="nebius-badge">
+              <div class="badge-title">Nebius Runtime Badge</div>
+              <div>model: <span id="nb-model">__NEBIUS_MODEL__</span></div>
+              <div>latencyMs: <span id="nb-lat">-</span> | tokensPerSec: <span id="nb-tps">-</span></div>
+              <div>mode: <span id="nb-mode">waiting</span></div>
+            </div>
+            <div class="badge-card" id="luxor-badge">
+              <div class="badge-title">Luxor Sandbox Receipt</div>
+              <div>provider: <span id="lx-prov">-</span></div>
+              <div>sandbox_id: <span id="lx-id">-</span></div>
+              <div>vm_duration_ms: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <h2 style="margin:0;">Live 5-Turn Redacted Mirror (<code>GET /api/turns</code>)</h2>
+            <button class="chip" type="button" onclick="loadTurns()">Refresh</button>
+          </div>
+          <div id="turns-list"><span class="phone-note">Loading turns...</span></div>
+        </section>
+      </div>
+
+      <div>
+        <section class="card">
+          <h2>Latest Audit Score</h2>
+          <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:10px;">
+            <span class="score-big" id="audit-score">--</span>
+            <span class="phone-note" id="audit-url">No site audited in this session yet</span>
+          </div>
+          <div id="audit-checks" class="phone-note">Run an audit to inspect TLS, TTFB, security headers, and broken links.</div>
+        </section>
+
+        <section class="card">
+          <h2>System Health (<code>GET /api/health</code>)</h2>
+          <div id="health-box" class="phone-note">Checking...</div>
+        </section>
+
+        <section class="card">
+          <h2>iMessage Commands</h2>
+          <div class="phone-note">
+            <div><strong>START</strong> — Onboarding &amp; quick guide</div>
+            <div><strong>&lt;url&gt;</strong> — Full sandbox audit + score</div>
+            <div><strong>FIX</strong> — Copy-paste headers &amp; meta patches</div>
+            <div><strong>COMPARE &lt;url2&gt;</strong> — Head-to-head comparison</div>
+            <div><strong>HEADERS / SSL / LINKS</strong> — Deep dive</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const sessionId = "web-" + (localStorage.getItem("shipcheck_sid") || (() => {
+      const id = Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("shipcheck_sid", id);
+      return id;
+    })());
+
+    function runSample(text) {
+      document.getElementById("msg-input").value = text;
+      submitBrain();
+    }
+
+    async function submitBrain(e) {
+      if (e) e.preventDefault();
+      const input = document.getElementById("msg-input");
+      const btn = document.getElementById("send-btn");
+      const box = document.getElementById("reply-box");
+      const msg = input.value.trim();
+      if (!msg) return;
+      btn.disabled = true;
+      btn.textContent = "Running...";
+      box.textContent = "Executing sandbox check + Nebius synthesis...";
+      try {
+        const res = await fetch("/api/brain", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: msg, session_id: sessionId })
+        });
+        const data = await res.json();
+        box.textContent = data.reply || JSON.stringify(data);
+        renderNebius(data.nebius);
+        renderLuxor(data.sandbox);
+        renderAudit(data.audit);
+        loadTurns();
+      } catch (err) {
+        box.textContent = "Request failed: " + err;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run";
+      }
+    }
+
+    function renderNebius(nb) {
+      if (!nb) return;
+      document.getElementById("nb-model").textContent = nb.model || "-";
+      document.getElementById("nb-lat").textContent = nb.latencyMs ?? "-";
+      document.getElementById("nb-tps").textContent = nb.tokensPerSec ?? "-";
+      const modeEl = document.getElementById("nb-mode");
+      if (nb.simulated) {
+        modeEl.textContent = "simulated (key missing)";
+        modeEl.className = "status-sim";
+      } else if (nb.fallback) {
+        modeEl.textContent = "fallback (" + (nb.reason || "error") + ")";
+        modeEl.className = "status-sim";
+      } else {
+        modeEl.textContent = "live";
+        modeEl.className = "status-ok";
+      }
+    }
+
+    function renderLuxor(sb) {
+      if (!sb) return;
+      document.getElementById("lx-prov").textContent = sb.provider || "-";
+      document.getElementById("lx-id").textContent = sb.sandbox_id || "-";
+      document.getElementById("lx-dur").textContent = sb.vm_duration_ms ?? "-";
+      document.getElementById("lx-exit").textContent = sb.exit_code ?? "-";
+    }
+
+    function renderAudit(audit) {
+      if (!audit || !audit.ok) return;
+      const sc = document.getElementById("audit-score");
+      sc.textContent = audit.score + "/100";
+      sc.style.color = audit.score >= 80 ? "#22c55e" : (audit.score >= 55 ? "#f59e0b" : "#ef4444");
+      document.getElementById("audit-url").textContent = audit.final_url || audit.url;
+      const sh = audit.security_headers || {};
+      const secCount = Object.values(sh).filter(Boolean).length;
+      const tlsDays = audit.tls && audit.tls.days_remaining != null ? audit.tls.days_remaining + "d" : "n/a";
+      document.getElementById("audit-checks").innerHTML =
+        `HTTP ${audit.status_code} · TTFB ${audit.ttfb_ms}ms · TLS ${tlsDays} · Security Headers ${secCount}/6 · Broken Links ${(audit.broken_links || []).length}`;
+    }
+
+    async function loadTurns() {
+      try {
+        const res = await fetch("/api/turns");
+        const data = await res.json();
+        const list = document.getElementById("turns-list");
+        const turns = data.turns || [];
+        if (!turns.length) {
+          list.innerHTML = '<span class="phone-note">No turns recorded yet.</span>';
+          return;
+        }
+        list.innerHTML = "";
+        for (const t of turns.slice().reverse()) {
+          const item = document.createElement("div");
+          item.className = "turn-item";
+          const meta = document.createElement("div");
+          meta.className = "turn-meta";
+          meta.textContent = `[${t.channel}] ${t.meta && t.meta.elapsed_ms ? t.meta.elapsed_ms + "ms" : ""}`;
+          const u = document.createElement("div");
+          u.className = "turn-user";
+          u.textContent = "> " + t.user_msg;
+          const b = document.createElement("div");
+          b.className = "turn-bot";
+          b.textContent = t.bot_reply;
+          item.appendChild(meta);
+          item.appendChild(u);
+          item.appendChild(b);
+          list.appendChild(item);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function loadHealth() {
+      try {
+        const res = await fetch("/api/health");
+        const h = await res.json();
+        const c = h.components || {};
+        document.getElementById("health-box").innerHTML =
+          `<div>service: <strong>${h.ok ? "ok" : "down"}</strong> (${h.uptime_s}s)</div>` +
+          `<div>nebius: <strong>${c.nebius_configured ? "live" : "mock"}</strong> (${c.nebius_model})</div>` +
+          `<div>luxor: <strong>${c.luxor_configured ? "live VM" : "local fallback"}</strong></div>` +
+          `<div>linq: <strong>${c.linq_live_replies ? "live iMessage" : "webhook ready"}</strong></div>`;
+      } catch (e) {}
+    }
+
+    loadTurns();
+    loadHealth();
+  </script>
+  __UJS_SLOT__
+</body>
+</html>

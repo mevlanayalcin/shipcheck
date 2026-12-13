@@ -1,0 +1,302 @@
+"""Offline test suite for ShipCheck (conversations, failure cases, webhooks, PII redaction)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.nebius_client import NebiusClient
+from app.redact import hash_person_id, redact_pii
+
+
+def _make_settings(tmp_path, **overrides) -> Settings:
+    base = {
+        "app_public_url": "https://shipcheck.example.com",
+        "port": 8090,
+        "db_path": str(tmp_path / "test.db"),
+        "linq_api_key": "linq-test-key",
+        "linq_api_base_url": "https://api.linqapp.com/api/partner/v3",
+        "linq_phone_number": "+14155550100",
+        "linq_webhook_secret": "whsec_" + base64.b64encode(b"super-secret-signing-key-32bytes").decode("ascii"),
+        "linq_live_replies_enabled": False,
+        "luxor_api_key": "",
+        "luxor_sandbox_name": "shipcheck-test",
+        "luxor_exec_timeout_seconds": 8.0,
+        "nebius_api_key": "",
+        "nebius_base_url": "https://api.tokenfactory.nebius.com/v1",
+        "nebius_model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "nebius_timeout_seconds": 2.0,
+        "shipmas_telemetry_url": "",
+        "shipmas_telemetry_key": "",
+        "shipmas_telemetry_salt": "test-salt",
+        "shipmas_ujs_src": "",
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _fake_probe(url: str) -> dict:
+    if "broken.example" in url:
+        return {
+            "ok": False,
+            "url": url,
+            "final_url": url,
+            "status_code": 0,
+            "ttfb_ms": 1200,
+            "total_ms": 1200,
+            "error": "Name or service not known",
+            "score": 0,
+            "issues": [{"severity": "high", "code": "unreachable", "detail": "DNS lookup failed"}],
+        }
+    if "stripe.com" in url:
+        return {
+            "ok": True,
+            "url": url,
+            "final_url": "https://stripe.com/",
+            "status_code": 200,
+            "redirect_count": 0,
+            "ttfb_ms": 110,
+            "total_ms": 180,
+            "body_bytes": 45000,
+            "server": "cloudflare",
+            "tls": {"enabled": True, "days_remaining": 82, "issuer": "DigiCert", "error": None},
+            "security_headers": {
+                "strict-transport-security": True,
+                "content-security-policy": True,
+                "x-content-type-options": True,
+                "x-frame-options": True,
+                "referrer-policy": True,
+                "permissions-policy": True,
+            },
+            "seo": {"title": "Stripe", "description": "Payments", "has_viewport": True, "og_title": True, "og_image": True, "h1_count": 1, "login_wall": False},
+            "links_checked": 4,
+            "broken_links": [],
+            "score": 100,
+            "issues": [],
+        }
+    return {
+        "ok": True,
+        "url": url,
+        "final_url": url.rstrip("/") + "/",
+        "status_code": 200,
+        "redirect_count": 1,
+        "ttfb_ms": 340,
+        "total_ms": 510,
+        "body_bytes": 18400,
+        "server": "nginx",
+        "tls": {"enabled": True, "days_remaining": 64, "issuer": "Let's Encrypt", "error": None},
+        "security_headers": {
+            "strict-transport-security": False,
+            "content-security-policy": False,
+            "x-content-type-options": False,
+            "x-frame-options": False,
+            "referrer-policy": True,
+            "permissions-policy": False,
+        },
+        "seo": {"title": "Demo App", "description": "", "has_viewport": False, "og_title": True, "og_image": False, "h1_count": 1, "login_wall": False},
+        "links_checked": 3,
+        "broken_links": [],
+        "score": 69,
+        "issues": [
+            {"severity": "med", "code": "missing_security_headers", "detail": "Missing 5/6 security headers: strict-transport-security, content-security-policy, x-content-type-options"},
+            {"severity": "med", "code": "missing_viewport", "detail": "Missing mobile viewport meta tag"},
+        ],
+    }
+
+
+def _sign_webhook(secret: str, webhook_id: str, ts: int, body: bytes) -> dict[str, str]:
+    raw_secret = secret[6:] if secret.startswith("whsec_") else secret
+    key = base64.b64decode(raw_secret)
+    msg = f"{webhook_id}.{ts}.{body.decode('utf-8')}".encode("utf-8")
+    sig = base64.b64encode(hmac.new(key, msg, hashlib.sha256).digest()).decode("ascii")
+    return {
+        "webhook-id": webhook_id,
+        "webhook-timestamp": str(ts),
+        "webhook-signature": f"v1,{sig}",
+        "Content-Type": "application/json",
+    }
+
+
+def test_companion_endpoints_and_conversation_flow(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    # 1. Zero login wall on GET / with one-tap sms: START button
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "sms:+14155550100?&amp;body=START" in r_home.text or "sms:+14155550100?&body=START" in r_home.text
+    assert "/api/brain" in r_home.text
+
+    # 2. Health endpoint
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["ok"] is True
+
+    # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
+    r1 = client.post("/api/brain", json={"message": "START", "session_id": "s1"})
+    assert r1.status_code == 200
+    assert "ShipCheck ready" in r1.json()["reply"]
+
+    r2 = client.post("/api/brain", json={"message": "demo.example.com", "session_id": "s1"})
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["audit"]["score"] == 69
+    assert j2["sandbox"]["provider"] == "mock_sandbox"
+    assert j2["nebius"]["simulated"] is True
+    assert set(["model", "latencyMs", "tokensPerSec"]).issubset(j2["nebius"].keys())
+
+    r3 = client.post("/api/brain", json={"message": "FIX", "session_id": "s1"})
+    assert r3.status_code == 200
+    assert "Strict-Transport-Security" in r3.json()["reply"]
+
+    r4 = client.post("/api/brain", json={"message": "COMPARE stripe.com", "session_id": "s1"})
+    assert r4.status_code == 200
+    assert "100/100" in r4.json()["reply"]
+    assert "stripe.com" in r4.json()["reply"]
+
+    r5 = client.post("/api/brain", json={"message": "HEADERS", "session_id": "s1"})
+    assert r5.status_code == 200
+    assert "Present (6/6)" in r5.json()["reply"]
+
+
+def test_failure_cases_ssrf_and_unreachable(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    # SSRF / private IP / localhost blocked
+    for bad in ["http://127.0.0.1:8080", "http://169.254.169.254/latest/meta-data", "http://localhost:3000", "http://10.0.0.1"]:
+        r = client.post("/api/brain", json={"message": bad, "session_id": "sec"})
+        assert r.status_code == 200
+        assert r.json()["intent"] == "invalid_url"
+
+    # Unreachable domain
+    r_unreach = client.post("/api/brain", json={"message": "https://broken.example", "session_id": "fail"})
+    assert r_unreach.status_code == 200
+    assert r_unreach.json()["intent"] == "audit_unreachable"
+    assert "Audit failed" in r_unreach.json()["reply"]
+
+
+def test_chat_state_isolation_between_sessions(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "alice"})
+    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "bob"})
+
+    fix_alice = client.post("/api/brain", json={"message": "FIX", "session_id": "alice"}).json()
+    fix_bob = client.post("/api/brain", json={"message": "FIX", "session_id": "bob"}).json()
+
+    assert "demo.example.com" in fix_alice["reply"]
+    assert "stripe.com" in fix_bob["reply"]
+    assert "zero urgent fixes" in fix_bob["reply"]
+
+
+def test_linq_webhook_security_dedup_echo_and_redaction(tmp_path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    inbound_payload = {
+        "event_type": "message.received",
+        "id": "msg_1",
+        "direction": "inbound",
+        "chat": {"id": "chat_99", "is_group": False},
+        "sender_handle": {"handle": "+14155559876"},
+        "parts": [{"type": "text", "value": "Check https://demo.example.com and email me at founder@demo.io or +14155559876"}],
+    }
+    raw = json.dumps(inbound_payload).encode("utf-8")
+
+    # 1. Invalid signature -> 401
+    bad_headers = _sign_webhook(cfg.linq_webhook_secret, "wh_bad", now, raw)
+    bad_headers["webhook-signature"] = "v1,deadbeef"
+    assert client.post("/webhooks/linq", content=raw, headers=bad_headers).status_code == 401
+
+    # 2. Expired timestamp (>300s) -> 401
+    old_headers = _sign_webhook(cfg.linq_webhook_secret, "wh_old", now - 400, raw)
+    assert client.post("/webhooks/linq", content=raw, headers=old_headers).status_code == 401
+
+    # 3. Valid webhook -> 200 and executes audit
+    ok_headers = _sign_webhook(cfg.linq_webhook_secret, "wh_1", now, raw)
+    r_ok = client.post("/webhooks/linq", content=raw, headers=ok_headers)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["intent"] == "audit"
+
+    # 4. Duplicate webhook-id -> ignored idempotently
+    r_dup = client.post("/webhooks/linq", content=raw, headers=ok_headers)
+    assert r_dup.status_code == 200
+    assert r_dup.json()["duplicate"] is True
+
+    # 5. Outbound echo ignored
+    echo_payload = {**inbound_payload, "id": "msg_2", "direction": "outbound"}
+    echo_raw = json.dumps(echo_payload).encode("utf-8")
+    echo_headers = _sign_webhook(cfg.linq_webhook_secret, "wh_2", now, echo_raw)
+    r_echo = client.post("/webhooks/linq", content=echo_raw, headers=echo_headers)
+    assert r_echo.status_code == 200
+    assert r_echo.json()["ignored"] is True
+
+    # 6. Opt-out keyword ignored
+    stop_payload = {**inbound_payload, "id": "msg_3", "parts": [{"type": "text", "value": "STOP"}]}
+    stop_raw = json.dumps(stop_payload).encode("utf-8")
+    stop_headers = _sign_webhook(cfg.linq_webhook_secret, "wh_3", now, stop_raw)
+    r_stop = client.post("/webhooks/linq", content=stop_raw, headers=stop_headers)
+    assert r_stop.status_code == 200
+    assert r_stop.json()["ignored"] is True
+
+    # 7. PII redaction in GET /api/turns
+    turns = client.get("/api/turns").json()["turns"]
+    assert len(turns) == 1
+    assert "4155559876" not in turns[0]["user_msg"]
+    assert "founder@demo.io" not in turns[0]["user_msg"]
+    assert "[REDACTED_PHONE]" in turns[0]["user_msg"]
+    assert "[REDACTED_EMAIL]" in turns[0]["user_msg"]
+
+
+def test_nebius_timeout_and_malformed_fallback(tmp_path):
+    cfg = _make_settings(tmp_path, nebius_api_key="test-key", nebius_timeout_seconds=0.1)
+    client = NebiusClient(cfg)
+
+    # Simulate timeout
+    async def slow_create(**kwargs):
+        await asyncio.sleep(0.5)
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=slow_create)))
+    res_timeout = asyncio.run(
+        client.complete(system_prompt="s", user_prompt="u", fallback_text="SAFE_FALLBACK")
+    )
+    assert res_timeout["text"] == "SAFE_FALLBACK"
+    assert res_timeout["telemetry"]["fallback"] is True
+
+    # Simulate empty/malformed model content
+    empty_resp = SimpleNamespace(
+        model=cfg.nebius_model_id,
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None))],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+    client._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=empty_resp)))
+    )
+    res_empty = asyncio.run(
+        client.complete(system_prompt="s", user_prompt="u", fallback_text="SAFE_FALLBACK")
+    )
+    assert res_empty["text"] == "SAFE_FALLBACK"
+    assert res_empty["telemetry"]["fallback"] is True
+
+
+def test_pii_and_telemetry_helpers():
+    assert redact_pii("Call +1 415-555-0199 or mail dev@shipcheck.ai") == "Call [REDACTED_PHONE] or mail [REDACTED_EMAIL]"
+    h1 = hash_person_id("+14155550199", "salt1")
+    h2 = hash_person_id("+14155550199", "salt1")
+    assert h1 == h2
+    assert h1.startswith("u_") and len(h1) == 26
