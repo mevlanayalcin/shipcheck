@@ -253,7 +253,7 @@ class ShipCheckBrain:
 
     async def _handle_audit(self, *, chat_id: str, raw: str, url: str, deadline: float) -> dict[str, Any]:
         try:
-            run = await self.luxor.audit(url)
+            run = await self.luxor.audit(url, budget_seconds=max(0.5, deadline - time.monotonic()))
         except Exception as exc:
             msg = (
                 f"URL probe timed out for {url}. Please retry."
@@ -415,7 +415,7 @@ class ShipCheckBrain:
             }
 
         try:
-            run2 = await self.luxor.audit(url2)
+            run2 = await self.luxor.audit(url2, budget_seconds=max(0.5, deadline - time.monotonic()))
         except Exception as exc:
             msg = (
                 f"URL probe timed out for {url2}. Please retry."

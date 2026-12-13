@@ -419,6 +419,8 @@ class LuxorSandboxRunner:
         self._sync_lock = threading.Lock()
         self._sandbox: Any = None
         self._sandbox_id: str | None = None
+        self._circuit_open_until: float = 0.0
+        self._circuit_cooldown_sec: float = 60.0
 
     @property
     def luxor_enabled(self) -> bool:
@@ -449,7 +451,7 @@ class LuxorSandboxRunner:
                 allow_outbound=True,
                 max_duration=600,
                 idle_timeout_minutes=5,
-                timeout=min(10.0, float(self.settings.luxor_exec_timeout_seconds) + 2.0),
+                timeout=min(5.0, float(self.settings.luxor_exec_timeout_seconds)),
             )
             self._sandbox = sb
             sb_id = getattr(sb, "id", None) or getattr(getattr(sb, "info", None), "id", None) or "luxor-active"
@@ -462,7 +464,9 @@ class LuxorSandboxRunner:
         cmd = f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_script}'))\" {b64_url} ShipCheck-Luxor/1.0"
 
         with self._sync_lock:
-            for attempt in range(2):
+            had_cached = self._sandbox is not None
+            attempts = 2 if had_cached else 1
+            for attempt in range(attempts):
                 sb = self._ensure_luxor_session_sync(force_recreate=(attempt == 1))
                 t0 = time.perf_counter()
                 try:
@@ -484,17 +488,17 @@ class LuxorSandboxRunner:
                     if res_ok and exit_code == 0 and stdout.strip():
                         data = json.loads(stdout.strip().splitlines()[-1])
                         return data, dur, exit_code, self._sandbox_id or "luxor-active"
-                    if attempt == 0:
+                    if attempt + 1 < attempts:
                         continue
                     raise RuntimeError("luxor probe failed")
                 except Exception:
-                    if attempt == 0:
+                    if attempt + 1 < attempts:
                         continue
                     raise
 
             raise RuntimeError("Luxor sandbox execution exhausted retries.")
 
-    async def audit(self, url: str) -> dict[str, Any]:
+    async def audit(self, url: str, *, budget_seconds: float | None = None) -> dict[str, Any]:
         """Run audit and return {audit, sandbox} receipt."""
         if self._probe_override is not None:
             t0 = time.perf_counter()
@@ -512,19 +516,7 @@ class LuxorSandboxRunner:
             }
 
         if self.luxor_enabled:
-            try:
-                data, dur, exit_code, sb_id = await asyncio.to_thread(self._exec_in_luxor_sync, url)
-                return {
-                    "audit": data,
-                    "sandbox": {
-                        "provider": "luxor_sandbox",
-                        "sandbox_id": sb_id,
-                        "vm_duration_ms": dur,
-                        "exit_code": exit_code,
-                        "simulated": False,
-                    },
-                }
-            except Exception:
+            if time.monotonic() < self._circuit_open_until:
                 data, dur, exit_code = await asyncio.to_thread(
                     _run_probe_locally, url, self.settings.luxor_exec_timeout_seconds
                 )
@@ -536,7 +528,48 @@ class LuxorSandboxRunner:
                         "vm_duration_ms": dur,
                         "exit_code": exit_code,
                         "simulated": True,
-                        "note": "Luxor sandbox failed; fell back to local subprocess probe",
+                        "note": "Luxor circuit open after recent failure/timeout; fell back to local subprocess probe",
+                    },
+                }
+
+            luxor_cap = min(
+                float(self.settings.luxor_exec_timeout_seconds),
+                max(
+                    0.25,
+                    (budget_seconds - 2.0)
+                    if budget_seconds is not None
+                    else float(self.settings.luxor_exec_timeout_seconds),
+                ),
+            )
+            try:
+                data, dur, exit_code, sb_id = await asyncio.wait_for(
+                    asyncio.to_thread(self._exec_in_luxor_sync, url),
+                    timeout=luxor_cap,
+                )
+                return {
+                    "audit": data,
+                    "sandbox": {
+                        "provider": "luxor_sandbox",
+                        "sandbox_id": sb_id,
+                        "vm_duration_ms": dur,
+                        "exit_code": exit_code,
+                        "simulated": False,
+                    },
+                }
+            except (asyncio.TimeoutError, Exception):
+                self._circuit_open_until = time.monotonic() + self._circuit_cooldown_sec
+                data, dur, exit_code = await asyncio.to_thread(
+                    _run_probe_locally, url, self.settings.luxor_exec_timeout_seconds
+                )
+                return {
+                    "audit": data,
+                    "sandbox": {
+                        "provider": "local_fallback",
+                        "sandbox_id": "local-subprocess",
+                        "vm_duration_ms": dur,
+                        "exit_code": exit_code,
+                        "simulated": True,
+                        "note": "Luxor sandbox timed out or failed; fell back to local subprocess probe",
                     },
                 }
 

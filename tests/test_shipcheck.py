@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.9"
+    assert r_health.json()["version"] == "1.2.10"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -366,6 +366,10 @@ def test_probe_script_blocks_ssrf_redirects_and_pins_ip():
 
         redir = ns["CountingRedirect"]()
         redir2 = ns["CountingRedirect"]()
+        orig_getaddrinfo = ns["socket"].getaddrinfo
+        ns["socket"].getaddrinfo = lambda host, port, **kw: [
+            (2, 1, 6, "", ("93.184.216.34", port)),
+        ]
         dummy_req = Request("https://example.com")
         next_req = redir.redirect_request(dummy_req, None, 302, "Found", {}, "https://example.com/v2")
         assert next_req is not None
@@ -1073,6 +1077,10 @@ def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_
         tel_calls += 1
         raise asyncio.CancelledError()
 
+    async def fake_typing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
     monkeypatch.setattr("app.main.send_reply", fake_send)
     monkeypatch.setattr("app.main.ping_user_telemetry", cancel_telemetry)
 
@@ -1400,6 +1408,10 @@ def test_sending_state_persists_on_cancellation_and_never_reclaims_or_resends(tm
         send_calls += 1
         raise asyncio.CancelledError()
 
+    async def fake_typing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
     monkeypatch.setattr("app.main.send_reply", cancel_mid_send)
     now = int(time.time())
     raw = json.dumps({
@@ -1680,6 +1692,10 @@ def test_atomic_send_barrier_blocks_concurrent_stop(tmp_path, monkeypatch):
         send_calls += 1
         return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False}
 
+    async def fake_typing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
     monkeypatch.setattr(app.state.brain, "handle_message", concurrent_stop_handle)
     monkeypatch.setattr("app.main.send_reply", mock_send)
 
@@ -1717,6 +1733,10 @@ def test_barrier_expiry_before_send_returns_503_failed_transient_not_ambiguous(t
         send_calls += 1
         return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False}
 
+    async def fake_typing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
     monkeypatch.setattr(app.state.brain, "handle_message", timed_handle)
     monkeypatch.setattr("app.main.send_reply", mock_send)
 
@@ -1849,12 +1869,14 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
             self.stdout_text = stdout_text
 
     class FakeSandbox:
-        def __init__(self, sid: str, fail_first: bool):
+        def __init__(self, sid: str, fail_on_second_exec: bool):
             self.id = sid
-            self._fail_first = fail_first
+            self.exec_calls = 0
+            self._fail_on_second_exec = fail_on_second_exec
 
         def exec(self, *args, **kwargs):
-            if self._fail_first:
+            self.exec_calls += 1
+            if self._fail_on_second_exec and self.exec_calls >= 2:
                 return FakeResult(False, 1, "")
             return FakeResult(
                 True,
@@ -1868,7 +1890,7 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
     def fake_create(**kwargs):
         create_kwargs_list.append(kwargs)
         idx = len(created) + 1
-        sb = FakeSandbox(f"sb_mock_{idx}", fail_first=(idx == 1))
+        sb = FakeSandbox(f"sb_mock_{idx}", fail_on_second_exec=(idx == 1))
         created.append(sb)
         return sb
 
@@ -1878,11 +1900,17 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
 
     cfg = _make_settings(tmp_path, luxor_api_key="lx_test_mock_key", luxor_exec_timeout_seconds=8.0)
     runner = LuxorSandboxRunner(cfg)
+
+    # Call 1 creates cached sb_mock_1 and succeeds
+    out1 = asyncio.run(runner.audit("https://example.com"))
+    assert out1["sandbox"]["sandbox_id"] == "sb_mock_1"
+
+    # Call 2 hits failure on cached sb_mock_1 -> terminates sb_mock_1, creates sb_mock_2, succeeds
     out = asyncio.run(runner.audit("https://example.com"))
 
     assert len(created) == 2
     assert terminated == ["sb_mock_1"]
-    assert all(k.get("timeout") is not None and k["timeout"] <= 10.0 for k in create_kwargs_list)
+    assert all(k.get("timeout") is not None and k["timeout"] <= 5.0 for k in create_kwargs_list)
     assert all(k.get("max_duration") == 600 and k.get("idle_timeout_minutes") == 5 for k in create_kwargs_list)
     assert out["sandbox"]["provider"] == "luxor_sandbox"
     assert out["sandbox"]["sandbox_id"] == "sb_mock_2"
@@ -1956,6 +1984,61 @@ def test_luxor_failure_falls_back_to_local_probe_and_shutdown_closes_sandbox(tmp
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
     assert closed == [True]
+
+
+def test_luxor_hung_create_times_out_opens_circuit_and_falls_back_to_local_probe(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import types
+    from app.luxor_runner import LuxorSandboxRunner
+
+    unblock_hung = threading.Event()
+    create_calls = 0
+
+    def hung_create(**kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        unblock_hung.wait(timeout=3.0)
+        raise RuntimeError("unblocked after wait")
+
+    fake_mod = types.ModuleType("luxor_ai")
+    fake_mod.Sandbox = types.SimpleNamespace(create=hung_create)
+    monkeypatch.setitem(sys.modules, "luxor_ai", fake_mod)
+    monkeypatch.setattr(
+        "app.luxor_runner._run_probe_locally",
+        lambda url, timeout_sec=8.0: (
+            {"ok": True, "url": url, "final_url": url, "score": 91},
+            15,
+            0,
+        ),
+    )
+
+    cfg = _make_settings(tmp_path, luxor_api_key="lx_test_hung_key", luxor_exec_timeout_seconds=0.35)
+    runner = LuxorSandboxRunner(cfg)
+
+    async def _run():
+        try:
+            t0 = time.perf_counter()
+            out1 = await runner.audit("https://example.com")
+            dt1 = time.perf_counter() - t0
+            assert dt1 < 1.0
+            assert out1["sandbox"]["provider"] == "local_fallback"
+            assert out1["sandbox"]["simulated"] is True
+            assert "timed out or failed" in out1["sandbox"]["note"]
+            assert create_calls == 1
+
+            # Second call immediately hits open circuit breaker without queueing on hung _sync_lock
+            t1 = time.perf_counter()
+            out2 = await runner.audit("https://example.com")
+            dt2 = time.perf_counter() - t1
+            assert dt2 < 0.25
+            assert out2["sandbox"]["provider"] == "local_fallback"
+            assert "circuit open" in out2["sandbox"]["note"]
+            assert create_calls == 1
+        finally:
+            unblock_hung.set()
+
+    asyncio.run(_run())
 
 
 
