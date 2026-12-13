@@ -1,5 +1,12 @@
 # ShipCheck — Ship Log
 
+## v1.2.20 (2026-12-13 — Peer-Feedback Hardened Release)
+- **Addressed Merry Shipmas Peer Feedback (`@ifan` & `@guoxinbo`):**
+  - Fixed stale upstream keep-alive `502` EOF between `audit` and `FIX` (`uvicorn --timeout-keep-alive 75` + Caddy `keepalive 30s`), added transparent 400ms client auto-retry, and replaced raw `SyntaxError` failures with a friendly message + clickable `#retry-btn` button.
+  - Enabled Merry Shipmas frame embedding via CSP `frame-ancestors 'self' https://app.merryshipmas.com` so testers do not hit a blank frame.
+  - Added plain-English `#audit-trust` provenance & reliability banner directly below the score (`Measured via isolated local probe... · Live Nebius AI summary` vs `Deterministic summary (AI fallback)` vs `Verified in live Luxor Linux VM`).
+  - Expanded offline suite to **70 passed** tests (adding Node.js UI tests for 502 auto-retry/Retry button/`#audit-trust` and `_handle_fix` deterministic fallback).
+
 ## v1.2.19 (2026-12-13 — Operator-Handoff Release)
 - **Shipped & Verified Live (`https://shipcheck.188-42-81-83.sslip.io`):**
   - FastAPI service (`--workers 1`) + zero-login-wall companion UI (`GET /`, `/og.svg`, `/api/health`, `/api/turns`, `POST /api/brain`, `POST /webhooks/linq`)

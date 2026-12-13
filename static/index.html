@@ -182,6 +182,7 @@
             <span class="score-big" id="audit-score">--</span>
             <span class="phone-note" id="audit-url">No site audited in this session yet</span>
           </div>
+          <div id="audit-trust" class="phone-note" style="margin-bottom:8px;"></div>
           <div id="audit-checks" class="phone-note">Run an audit to inspect TLS, TTFB, security headers, and broken links.</div>
         </section>
 
@@ -219,6 +220,54 @@
       submitBrain();
     }
 
+    let lastProbeTrustNote = "";
+
+    function showBrainError(box, message) {
+      box.textContent = "";
+      const msgDiv = document.createElement("div");
+      msgDiv.className = "status-sim";
+      msgDiv.textContent = message;
+      box.appendChild(msgDiv);
+      const wrap = document.createElement("div");
+      wrap.style.marginTop = "8px";
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.id = "retry-btn";
+      retryBtn.className = "chip";
+      retryBtn.textContent = "Retry";
+      retryBtn.onclick = () => submitBrain();
+      wrap.appendChild(retryBtn);
+      box.appendChild(wrap);
+    }
+
+    async function fetchBrainOnce(msg) {
+      const res = await fetch("/api/brain", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg, session_id: sessionId })
+      });
+      let data = null;
+      if (typeof res.text === "function") {
+        const rawText = await res.text();
+        if (rawText && rawText.trim()) {
+          try {
+            data = JSON.parse(rawText);
+          } catch (_) {
+            data = null;
+          }
+        }
+      } else if (typeof res.json === "function") {
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = null;
+        }
+      }
+      const status = typeof res.status === "number" ? res.status : (res.ok === false ? 500 : 200);
+      const isOk = res.ok !== undefined ? !!res.ok : (status >= 200 && status < 300);
+      return { status, isOk, data };
+    }
+
     async function submitBrain(e) {
       if (e) e.preventDefault();
       const input = document.getElementById("msg-input");
@@ -230,20 +279,47 @@
       btn.textContent = "Running...";
       box.textContent = "__RUNNER_BUSY_TEXT__";
       try {
-        const res = await fetch("/api/brain", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: msg, session_id: sessionId })
-        });
-        const data = await res.json();
+        let attempt = null;
+        let netErr = null;
+        for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
+          netErr = null;
+          try {
+            attempt = await fetchBrainOnce(msg);
+          } catch (err) {
+            attempt = null;
+            netErr = err;
+          }
+          const transient = !attempt || attempt.status === 502 || attempt.status === 503 || attempt.status === 504 || (attempt.isOk && !attempt.data);
+          if (!transient || tryIdx === 1) break;
+          await new Promise(r => setTimeout(r, 400));
+        }
+
+        if (!attempt || !attempt.isOk || !attempt.data) {
+          let friendly = "Temporary connection hiccup — could not reach ShipCheck. Click Retry below.";
+          if (attempt && attempt.status === 429) {
+            friendly = "Rate limit reached — please wait a few seconds and click Retry.";
+          } else if (attempt && attempt.status >= 500) {
+            friendly = `Could not reach ShipCheck (HTTP ${attempt.status}) — temporary connection hiccup. Click Retry below.`;
+          } else if (attempt && attempt.status && !attempt.isOk) {
+            const detail = attempt.data && attempt.data.detail ? `: ${typeof attempt.data.detail === "string" ? attempt.data.detail : "invalid input"}` : "";
+            friendly = `Request failed (HTTP ${attempt.status})${detail}. Click Retry below.`;
+          } else if (netErr && netErr.message) {
+            friendly = "Temporary connection error — could not reach ShipCheck. Click Retry below.";
+          }
+          showBrainError(box, friendly);
+          loadHealth();
+          return;
+        }
+
+        const data = attempt.data;
         box.textContent = data.reply || JSON.stringify(data);
         renderNebius(data.nebius);
         renderLuxor(data.sandbox, data.audit, data.intent);
-        renderAudit(data.audit);
+        renderAudit(data.audit, data.sandbox, data.nebius);
         loadTurns();
         loadHealth();
       } catch (err) {
-        box.textContent = "Request failed: " + err;
+        showBrainError(box, "Temporary connection error — please click Retry.");
         loadHealth();
       } finally {
         btn.disabled = false;
@@ -303,7 +379,7 @@
       document.getElementById("lx-exit").textContent = sb.exit_code ?? "-";
     }
 
-    function renderAudit(audit) {
+    function renderAudit(audit, sandbox, nebius) {
       if (!audit || !audit.ok) return;
       const sc = document.getElementById("audit-score");
       sc.textContent = audit.score + "/100";
@@ -314,6 +390,24 @@
       const tlsDays = audit.tls && audit.tls.days_remaining != null ? audit.tls.days_remaining + "d" : "n/a";
       document.getElementById("audit-checks").textContent =
         `HTTP ${audit.status_code} · TTFB ${audit.ttfb_ms}ms · TLS ${tlsDays} · Security Headers ${secCount}/6 · Broken Links ${(audit.broken_links || []).length}`;
+      const trustEl = document.getElementById("audit-trust");
+      if (trustEl) {
+        if (sandbox) {
+          const isLiveLuxor = sandbox.provider === "luxor_sandbox" && sandbox.simulated === false && sandbox.probe_ok === true;
+          lastProbeTrustNote = isLiveLuxor
+            ? "Verified in live Luxor Linux VM (real HTTP/TLS/header data)"
+            : "Measured via isolated local probe (real live HTTP/TLS/header data; Luxor Cloud VM pending activation)";
+        } else if (!lastProbeTrustNote) {
+          lastProbeTrustNote = "Measured via isolated local probe (real live HTTP/TLS/header data; Luxor Cloud VM pending activation)";
+        }
+        let aiNote = "";
+        if (nebius) {
+          if (nebius.fallback) aiNote = " · Deterministic summary (AI fallback)";
+          else if (nebius.simulated) aiNote = " · Deterministic summary (AI key unset)";
+          else aiNote = " · Live Nebius AI summary";
+        }
+        trustEl.textContent = lastProbeTrustNote + aiNote;
+      }
     }
 
     async function loadTurns() {

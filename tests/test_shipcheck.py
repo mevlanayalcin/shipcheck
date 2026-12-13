@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.19"
+    assert r_health.json()["version"] == "1.2.20"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2570,7 +2570,7 @@ const elementIds = [
   "msg-input", "send-btn", "reply-box",
   "nb-model", "nb-lat", "nb-tps", "nb-mode",
   "lx-title", "lx-id-label", "lx-dur-label", "lx-prov", "lx-id", "lx-dur", "lx-exit",
-  "audit-score", "audit-url", "audit-checks",
+  "audit-score", "audit-url", "audit-checks", "audit-trust",
   "turns-list", "sandbox-pill", "health-box",
 ];
 const elements = Object.fromEntries(elementIds.map(id => [id, makeEl(id)]));
@@ -2632,6 +2632,7 @@ let healthState = { ok: true, uptime_s: 1, components: { nebius_configured: true
 const sandboxCtx = {
   console,
   encodeURIComponent,
+  setTimeout: (fn) => { fn(); return 0; },
   localStorage: {
     getItem: k => (storage.has(k) ? storage.get(k) : null),
     setItem: (k, v) => storage.set(k, String(v)),
@@ -2651,10 +2652,10 @@ const sandboxCtx = {
       } else if (next.sandbox && next.sandbox.provider === "local_fallback") {
         healthState = { ...healthState, components: { ...healthState.components, luxor_live_verified: false } };
       }
-      return { json: async () => next };
+      return { ok: true, status: 200, text: async () => JSON.stringify(next), json: async () => next };
     }
-    if (String(url).startsWith("/api/turns")) return { json: async () => ({ turns: [] }) };
-    if (url === "/api/health") return { json: async () => healthState };
+    if (String(url).startsWith("/api/turns")) return { ok: true, status: 200, json: async () => ({ turns: [] }) };
+    if (url === "/api/health") return { ok: true, status: 200, json: async () => healthState };
     throw new Error("Unexpected URL: " + url);
   },
 };
@@ -3444,6 +3445,197 @@ def test_contended_read_timeout_finalization_converges_to_ambiguous_timeout_with
         r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
         assert r2.status_code == 200 and r2.json()["duplicate"] is True
         assert send_calls == 1
+
+
+def test_ui_submit_brain_retries_502_renders_retry_button_and_audit_trust(tmp_path):
+    import re
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin
+
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+    html_text = client.get("/").text
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html_text, re.S)
+    assert scripts
+    page_script = "\n".join(scripts)
+
+    harness = """
+const vm = require("vm");
+const fs = require("fs");
+const pageScript = fs.readFileSync(0, "utf8");
+
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    textContent: "",
+    className: "",
+    disabled: false,
+    style: {},
+    children: [],
+    appendChild(child) { this.children.push(child); },
+  };
+}
+
+function findById(node, targetId) {
+  if (!node) return null;
+  if (node.id === targetId) return node;
+  for (const ch of node.children || []) {
+    const found = findById(ch, targetId);
+    if (found) return found;
+  }
+  return null;
+}
+
+const elementIds = [
+  "msg-input", "send-btn", "reply-box",
+  "nb-model", "nb-lat", "nb-tps", "nb-mode",
+  "lx-title", "lx-id-label", "lx-dur-label", "lx-prov", "lx-id", "lx-dur", "lx-exit",
+  "audit-score", "audit-url", "audit-checks", "audit-trust",
+  "turns-list", "sandbox-pill", "health-box",
+];
+const elements = Object.fromEntries(elementIds.map(id => [id, makeEl(id)]));
+const storage = new Map();
+
+const rawResponses = [
+  // Attempt 1 fails with empty-body 502 (stale keepalive EOF); auto-retry Attempt 2 succeeds
+  { ok: false, status: 502, text: "" },
+  {
+    ok: true, status: 200,
+    text: JSON.stringify({
+      reply: "Add HSTS + CSP headers",
+      intent: "fix",
+      audit: { ok: true, score: 85, final_url: "https://merryshipmas.com/", status_code: 200, ttfb_ms: 35, tls: { days_remaining: 57 }, security_headers: { "strict-transport-security": true }, broken_links: [] },
+      sandbox: null,
+      nebius: { model: "ds", latencyMs: 120, tokensPerSec: 90, simulated: false, fallback: false },
+    }),
+  },
+  // Next two attempts both fail with empty-body 502 -> friendly message + Retry button
+  { ok: false, status: 502, text: "" },
+  { ok: false, status: 502, text: "" },
+  // Clicking #retry-btn runs Attempt 5 -> succeeds
+  {
+    ok: true, status: 200,
+    text: JSON.stringify({
+      reply: "Retried FIX succeeded",
+      intent: "fix",
+      audit: { ok: true, score: 85, final_url: "https://merryshipmas.com/", status_code: 200, ttfb_ms: 35, tls: { days_remaining: 57 }, security_headers: { "strict-transport-security": true }, broken_links: [] },
+      sandbox: null,
+      nebius: { model: "ds", latencyMs: 95, tokensPerSec: 110, simulated: false, fallback: true },
+    }),
+  },
+];
+
+let brainFetchCalls = 0;
+const sandboxCtx = {
+  console,
+  encodeURIComponent,
+  setTimeout: (fn) => { fn(); return 0; },
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+  },
+  window: { crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } } },
+  crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } },
+  document: {
+    getElementById: id => elements[id] || (elements[id] = makeEl(id)),
+    createElement: tag => makeEl(tag),
+    createTextNode: txt => ({ textContent: String(txt) }),
+  },
+  fetch: async (url) => {
+    if (url === "/api/brain") {
+      brainFetchCalls += 1;
+      const next = rawResponses.shift();
+      return { ok: next.ok, status: next.status, text: async () => next.text };
+    }
+    if (String(url).startsWith("/api/turns")) return { ok: true, status: 200, json: async () => ({ turns: [] }) };
+    if (url === "/api/health") return { ok: true, status: 200, json: async () => ({ ok: true, uptime_s: 1, components: { nebius_configured: true, nebius_model: "ds", luxor_configured: false, luxor_live_verified: false, linq_configured: true, linq_inbound_verified: false } }) };
+    throw new Error("Unexpected URL: " + url);
+  },
+};
+
+vm.runInNewContext(pageScript, sandboxCtx);
+
+(async () => {
+  const assert = (cond, msg) => { if (!cond) throw new Error("UI Trust/Retry Assertion Failed: " + msg); };
+  const flush = () => new Promise(r => setImmediate(r));
+
+  // 1. Auto-retry transparently recovers from single empty-body 502 without surfacing SyntaxError
+  elements["msg-input"].value = "FIX";
+  await sandboxCtx.submitBrain();
+  await flush();
+  assert(brainFetchCalls === 2, "expected 2 fetches for auto-retry, got " + brainFetchCalls);
+  assert(elements["reply-box"].textContent === "Add HSTS + CSP headers", "unexpected reply: " + elements["reply-box"].textContent);
+
+  // 2. Persistent empty-body 502 shows friendly error + clickable #retry-btn (never raw SyntaxError)
+  elements["msg-input"].value = "FIX";
+  await sandboxCtx.submitBrain();
+  await flush();
+  assert(brainFetchCalls === 4, "expected 4 fetches after failed retry, got " + brainFetchCalls);
+  const errChildren = elements["reply-box"].children || [];
+  const allText = errChildren.map(c => c.textContent || "").join(" ");
+  assert(allText.includes("Could not reach ShipCheck (HTTP 502)"), "missing friendly error text: " + allText);
+  assert(!allText.includes("SyntaxError"), "must not leak raw SyntaxError: " + allText);
+  const retryBtn = findById(elements["reply-box"], "retry-btn");
+  assert(retryBtn && typeof retryBtn.onclick === "function", "missing clickable #retry-btn");
+
+  // 3. Clicking #retry-btn re-submits FIX cleanly and sets fallback AI note
+  await retryBtn.onclick();
+  await flush();
+  assert(brainFetchCalls === 5, "expected 5 fetches after manual retry, got " + brainFetchCalls);
+  assert(elements["reply-box"].textContent === "Retried FIX succeeded", "manual retry reply mismatch");
+  assert(elements["audit-trust"].textContent.includes("Deterministic summary (AI fallback)"), "missing fallback AI note: " + elements["audit-trust"].textContent);
+
+  // 4. renderAudit trust provenance transitions accurately across local probe vs live Luxor VM + FIX preservation
+  const sampleAudit = { ok: true, score: 92, final_url: "https://good.example/", status_code: 200, ttfb_ms: 40, tls: { days_remaining: 80 }, security_headers: { hsts: true }, broken_links: [] };
+  sandboxCtx.renderAudit(sampleAudit, { provider: "local_fallback", simulated: true, probe_ok: true }, { fallback: false, simulated: false });
+  assert(elements["audit-trust"].textContent.startsWith("Measured via isolated local probe") && elements["audit-trust"].textContent.includes("Live Nebius AI summary"), "local_fallback trust mismatch: " + elements["audit-trust"].textContent);
+
+  sandboxCtx.renderAudit(sampleAudit, { provider: "luxor_sandbox", simulated: false, probe_ok: true }, { fallback: false, simulated: false });
+  assert(elements["audit-trust"].textContent.startsWith("Verified in live Luxor Linux VM") && elements["audit-trust"].textContent.includes("Live Nebius AI summary"), "luxor live trust mismatch: " + elements["audit-trust"].textContent);
+
+  sandboxCtx.renderAudit(sampleAudit, null, { fallback: true, simulated: false });
+  assert(elements["audit-trust"].textContent.startsWith("Verified in live Luxor Linux VM") && elements["audit-trust"].textContent.includes("Deterministic summary (AI fallback)"), "FIX provenance preservation mismatch: " + elements["audit-trust"].textContent);
+
+  console.log("UI_RETRY_TRUST_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        input=page_script,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "UI_RETRY_TRUST_OK" in proc.stdout
+
+
+def test_fix_returns_deterministic_header_patches_when_nebius_fails(tmp_path, monkeypatch):
+    cfg = _make_settings(tmp_path, nebius_api_key="dummy_test_key")
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    async def broken_create(*args, **kwargs):
+        raise RuntimeError("upstream timeout")
+
+    monkeypatch.setattr(app.state.nebius._client.chat.completions, "create", broken_create)
+    client = TestClient(app)
+
+    r_audit = client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "sess_fix_fallback_01"})
+    assert r_audit.status_code == 200
+    assert r_audit.json()["audit"]["score"] == 69
+
+    r_fix = client.post("/api/brain", json={"message": "FIX", "session_id": "sess_fix_fallback_01"})
+    assert r_fix.status_code == 200
+    body = r_fix.json()
+    assert body["intent"] == "fix"
+    assert body["nebius"]["fallback"] is True
+    assert "Strict-Transport-Security" in body["reply"]
+    assert "Content-Security-Policy" in body["reply"]
 
 
 
