@@ -1,19 +1,17 @@
-# ShipCheck (v1.2.22 — Live Luxor Sandbox & Web Auditor Release)
+# ShipCheck (v1.2.23 — Live iPhone iMessage, Luxor Sandbox & Nebius Release)
 
-**Test any URL live on the web now inside a real Luxor Agent Cloud Linux VM sandbox for HTTP/TLS/header/SEO audits & copy-paste fixes in ~3 seconds (physical iPhone iMessage round-trip pending operator SMS send).**
+**Test any URL over iMessage or on the web inside a real Luxor Agent Cloud Linux VM sandbox for HTTP/TLS/header/SEO audits & copy-paste fixes in ~3 seconds.**
 
-Built for **Merry Shipmas 2026** (**Live Luxor Sandbox Release Scope:** Luxor Agent Cloud Linux VM sandbox, Web Brain Auditor, Nebius Token Factory, and Linq Standard Webhooks/allowlist are verified live; physical iPhone SMS round-trip remains pending):
-- **Main Challenge:** Linq — One Text Away (Standard Webhooks & shared-line allowlist `+90•••3640` active; physical iPhone SMS round-trip & Dedicated line upgrade pending operator send)
+Built for **Merry Shipmas 2026** (**All 3 Challenge Tracks Verified Live:** Physical iPhone iMessage + Linq Standard Webhooks, Luxor Agent Cloud Linux VM sandbox, and Nebius Token Factory):
+- **Main Challenge:** Linq — One Text Away (**Live-verified** end-to-end physical iPhone iMessage round-trip from allowlisted `+90•••3640` to `+12055030508`: `START`, `https://merryshipmas.com` `85/100` in `3.46s`, `FIX` in `1.87s`, `COMPARE`, `https://stripe.com` `98/100` in `1.74s` — all 5 `webhook_deliveries` rows `delivered`; shared line remains allowlist-gated for other senders, Dedicated line upgrade required for open public iMessage senders)
 - **Power-Up 1:** Luxor Agent Cloud (`luxor-ai 1.12.0` live-verified with `LUXOR_API_KEY`, real Linux VM sandbox IDs, `simulated: false`, `probe_ok: true`, and sanitized `local_fallback` resilience)
 - **Power-Up 2:** Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017` live + runtime badge)
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 5 security headers including `Content-Security-Policy` with `frame-ancestors 'self' https://app.merryshipmas.com` — omitting legacy `X-Frame-Options: DENY` so Merry Shipmas's embedded test frame renders cleanly across all browsers — zero login wall), `GET /api/health` (`v1.2.22`, `"luxor_configured": true`, `"luxor_live_verified": true` once the running worker completes an `ok=True` VM audit), `POST /api/brain` where `audit` and `COMPARE` URL probes execute inside a real **Luxor Agent Cloud Linux VM sandbox** (`provider: "luxor_sandbox"`, `simulated: false`, `probe_ok: true`, with clearly labeled `local_fallback` when the single-slot VM is busy, failing, or timed out) and `FIX` synthesizes copy-paste patches via **Nebius Token Factory** (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) over the last audit (`sandbox: null`), with client single-retry + friendly Retry button on transient gateway errors, storage-safe in-memory `sessionId` fallback for blocked third-party iframe `localStorage`, and plain-English `#audit-trust` provenance badge below the score, Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
-- **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption claims.
-- **Remaining pending operator action (honestly gated in `/api/health` and UI):**
-  1. Physical iPhone SMS round-trip from allowlisted `+90•••3640` (or Dedicated line upgrade for open public senders) -> `linq_inbound_verified=false` (Linq webhook has been verified via live self-signed requests and mocked outbound `send_reply` tests only; shared-line allowlist disclosure remains visible even after allowlisted round-trip verification).
-  *(Note: `LUXOR_API_KEY` is now activated and live-verified on `bedirai-prod-2`, with `"luxor_live_verified"` promoting automatically after the first `ok=True` Cloud VM audit.)*
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 5 security headers including `Content-Security-Policy` with `frame-ancestors 'self' https://app.merryshipmas.com` — omitting legacy `X-Frame-Options: DENY` so Merry Shipmas's embedded test frame renders cleanly across all browsers — zero login wall), `GET /api/health` (`v1.2.23`, `"luxor_configured": true`, `"luxor_live_verified": true` once the running worker completes an `ok=True` VM audit, `"linq_inbound_verified": true`, `"linq_line_mode": "shared"`, `"linq_contact_allowlist_required": true`), `POST /api/brain` and Linq `POST /webhooks/linq` where `audit` and `COMPARE` URL probes execute inside a real **Luxor Agent Cloud Linux VM sandbox** (`provider: "luxor_sandbox"`, `simulated: false`, `probe_ok: true`, with clearly labeled `local_fallback` when the single-slot VM is busy, failing, or timed out) and `FIX` synthesizes copy-paste patches via **Nebius Token Factory** (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) over the last audit (`sandbox: null`), with client single-retry + friendly Retry button on transient gateway errors, storage-safe in-memory `sessionId` fallback for blocked third-party iframe `localStorage`, and plain-English `#audit-trust` provenance badge below the score.
+- **Physical iPhone iMessage Proof (`linq_inbound_verified=true`):** Allowlisted operator iPhone (`+90•••3640`) completed a full live round-trip to `+12055030508` over Linq Partner API v3 webhook subscription `331eaf69-e17b-4343-8905-efd97a04abdc` (`f0456b7d-...` `START`, `1ddd37f2-...` `merryshipmas.com` `85/100`, `0dd7376c-...` `FIX`, `e21f7a7a-...` `COMPARE`, `e0d12072-...` `stripe.com` `98/100` — all `status = 'delivered'`). Shared-line allowlist notice remains disclosed in `/api/health`, `GET /`, and `/og.svg` (public judges/testers use the zero-login-wall Web Brain Tester unless upgraded to a Dedicated line).
+- **Telemetry note:** One earlier counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from a synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption counts.
 
 ## Architecture
 
@@ -77,11 +75,11 @@ pytest -v
 2. Click **merryshipmas.com** in the **Web Brain Tester** (`POST /api/brain`, primary live judge path) (`5–10s`).
 3. Inspect the live audit score, **Nebius Runtime Badge** (`{ model, latencyMs, tokensPerSec }`), and **Probe / Luxor Execution Receipt** (`10–20s`).
 4. Click **FIX** or **COMPARE**, and inspect the PII-redacted 5-turn mirror at `GET /api/turns` (`20–30s`).
-   - *Remaining Pending Operator Action:* Physical iMessage SMS round-trip to `+12055030508` (operator phone allowlisted on shared line; public senders require Dedicated upgrade; `linq_inbound_verified=false`). Luxor Agent Cloud Linux VM (`luxor_configured=true`, `luxor_live_verified=true`) is active and live-verified.
+   - *Channel Status:* Allowlisted iPhone iMessage round-trip (`+90•••3640` ↔ `+12055030508`) is verified live (`linq_inbound_verified=true`, `linq_line_mode=shared`; public senders require Dedicated upgrade and use the Web Brain Tester above). Luxor Agent Cloud Linux VM (`luxor_configured=true`, `luxor_live_verified=true`) is active and live-verified.
 
-## 60-Second Real iPhone Demo Plan (Pending Operator Physical SMS Send)
+## 60-Second Real iPhone Demo Flow (Verified Live on `+12055030508`)
 
-1. Text `START` directly from the allowlisted iPhone (`+90•••3640`) to `+12055030508` in Messages (or tap the SMS link on iPhone Safari) → receive crisp welcome reply (`~1s`).
-2. Send `https://merryshipmas.com` → typing indicator appears, probe/Luxor + Nebius audit returns in `<10s` with score and top 3 issues.
-3. Reply `FIX` → receives exact copy-paste headers/meta patches for that site in `<6s`.
-4. Reply `COMPARE https://stripe.com` → receives head-to-head comparison and score delta.
+1. Text `START` from allowlisted iPhone (`+90•••3640`) to `+12055030508` in iMessage → instant welcome reply (`~1s`).
+2. Send `https://merryshipmas.com` → live Luxor Linux VM (`luxor_sandbox`) + Nebius audit returns in `~3.5s` (`85/100`, TTFB `60ms`, 5 missing headers, TLS validity).
+3. Reply `FIX` → receives tailored `vercel.json` security header patch via Nebius in `~1.9s`.
+4. Send `https://stripe.com` or `COMPARE <url2>` → returns live `luxor_sandbox` + Nebius score (`98/100`, `1.74s`) and issues.

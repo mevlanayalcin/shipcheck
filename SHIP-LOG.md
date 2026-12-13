@@ -1,5 +1,15 @@
 # ShipCheck — Ship Log
 
+## v1.2.23 (2026-12-13 — Live Physical iPhone iMessage + Luxor VM + Nebius Verification)
+- **Physical iPhone iMessage End-to-End Verified (`linq_inbound_verified=true`):**
+  - Completed full live physical iPhone (`+90•••3640`) ↔ `+12055030508` iMessage round-trip over Linq Partner API v3 webhook `331eaf69-e17b-4343-8905-efd97a04abdc`:
+    - `START` (`webhook_id: f0456b7d-...`, `delivered`) -> welcome reply in `1ms`.
+    - `https://merryshipmas.com` (`webhook_id: 1ddd37f2-...`, `delivered`) -> `luxor_sandbox` + Nebius `85/100` audit in `3.46s`.
+    - `FIX` (`webhook_id: 0dd7376c-...`, `delivered`) -> Nebius `vercel.json` patch in `1.87s`.
+    - `COMPARE` (`webhook_id: e21f7a7a-...`, `delivered`) -> command prompt in `1ms`.
+    - `https://stripe.com` (`webhook_id: e0d12072-...`, `delivered`) -> `luxor_sandbox` + Nebius `98/100` audit in `1.74s`.
+  - Promoted `LINQ_INBOUND_VERIFIED=true` on `bedirai-prod-2` (keeping `LINQ_LINE_MODE=shared` allowlist disclosure across `/api/health`, `GET /`, and `/og.svg`), pinned `luxor-ai>=1.12.0` in `requirements.txt`, bumped `APP_VERSION = "1.2.23"`, verified `71 passed` offline tests and `0` gitleaks, and preserved disclosure that 1 prior synthetic `probe_verify` telemetry ping is excluded from organic counts.
+
 ## v1.2.22 (2026-12-13 — Live Luxor Agent Cloud Linux VM Activation)
 - **Live Luxor Cloud VM Activated (`luxor_configured=true`, `luxor_live_verified=true`):**
   - Completed Luxor Agent Cloud onboarding under personal `@mevlanayalcin` (`LUXOR_API_KEY` provisioned on `bedirai-prod-2`, `chmod 600` `.env`).
@@ -32,4 +42,4 @@
 
 ## Current Portal & Operator Status
 - **Merry Shipmas Submission:** `SHIPCHECK-C20595-R1` (`Submitted for judging`, `2/2 given` via MondoTool & FitPlan AI, `2/2 received` via `@ifan` & `@guoxinbo`, `1/1 linked version`).
-- **Remaining Optional Step:** Physical iPhone SMS round-trip (`+90•••3640` -> `+12055030508`) per `README.md` (`linq_inbound_verified=false`). Luxor Cloud VM (`luxor_configured=true`, `luxor_live_verified=true`) is verified live.
+- **Live Tracks Verified (`v1.2.23`):** Physical iPhone iMessage (`linq_inbound_verified=true`, shared allowlisted line `+12055030508`), Luxor Agent Cloud Linux VM (`luxor_configured=true`, `luxor_live_verified=true`), and Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`).
