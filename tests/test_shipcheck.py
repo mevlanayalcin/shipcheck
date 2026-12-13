@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.14"
+    assert r_health.json()["version"] == "1.2.15"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2235,6 +2235,26 @@ def test_child_subprocess_external_network_is_blocked_in_offline_suite():
     assert proc_gc.returncode != 0
     assert "PermissionError" in proc_gc.stderr
 
+    # 6. On x86_64, x32-ABI syscalls (nr >= 0x40000000) are also denied with EPERM
+    import platform
+    if platform.machine().lower() in {"x86_64", "amd64"}:
+        x32_check = (
+            "import ctypes, sys; "
+            "libc = ctypes.CDLL('libc.so.6', use_errno=True); "
+            "rc = libc.syscall(0x40000000 | 39); "
+            "err = ctypes.get_errno(); "
+            "print(f'RC={rc} ERRNO={err}'); "
+            "sys.exit(0 if rc == -1 and err == 1 else 2)"
+        )
+        proc_x32 = subprocess.run(
+            [sys.executable, "-I", "-c", x32_check],
+            env={},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc_x32.returncode == 0, f"stdout={proc_x32.stdout} stderr={proc_x32.stderr}"
+
 
 def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monkeypatch):
     import sys
@@ -2568,6 +2588,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
 
 (async () => {
   const assert = (cond, msg) => { if (!cond) throw new Error("UI Assertion Failed: " + msg); };
+  const flush = () => new Promise(r => setImmediate(r));
   const snap = () => ({
     lxTitle: elements["lx-title"].textContent,
     lxIdLbl: elements["lx-id-label"].textContent,
@@ -2583,6 +2604,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
   // 1. Zero-exit ok=false must NOT promote Luxor receipt
   elements["msg-input"].value = "https://bad.example";
   await sandboxCtx.submitBrain();
+  await flush();
   let s1 = snap();
   assert(s1.lxTitle === "Probe Execution Receipt", "t1 title=" + s1.lxTitle);
   assert(s1.lxIdLbl === "runner_id" && s1.lxDurLbl === "probe_duration_ms", "t1 labels");
@@ -2591,6 +2613,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
   // 2. Live Luxor ok=true promotes receipt + health pill updates via loadHealth()
   elements["msg-input"].value = "https://good.example";
   await sandboxCtx.submitBrain();
+  await flush();
   let s2 = snap();
   assert(s2.lxTitle === "Luxor Sandbox Receipt", "t2 title=" + s2.lxTitle);
   assert(s2.lxIdLbl === "sandbox_id" && s2.lxDurLbl === "vm_duration_ms", "t2 labels");
@@ -2601,6 +2624,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
   // 3. FIX clears stale Luxor receipt fields & resets labels
   elements["msg-input"].value = "FIX";
   await sandboxCtx.submitBrain();
+  await flush();
   let s3 = snap();
   assert(s3.lxTitle === "Probe Execution Receipt", "t3 title=" + s3.lxTitle);
   assert(s3.lxIdLbl === "runner_id" && s3.lxDurLbl === "probe_duration_ms", "t3 labels");
@@ -2609,6 +2633,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
   // 4. compare_unreachable with probe_ok=false must NOT promote even though previous audit is ok=true
   elements["msg-input"].value = "COMPARE https://broken.example";
   await sandboxCtx.submitBrain();
+  await flush();
   let s4 = snap();
   assert(s4.lxTitle === "Probe Execution Receipt", "t4 title=" + s4.lxTitle);
   assert(s4.nbMode === "none", "t4 nbMode=" + s4.nbMode);
@@ -2616,6 +2641,7 @@ vm.runInNewContext(pageScript, sandboxCtx);
   // 5. Fallback refreshes receipt and top #sandbox-pill back to pending
   elements["msg-input"].value = "https://fallback.example";
   await sandboxCtx.submitBrain();
+  await flush();
   let s5 = snap();
   assert(s5.lxTitle === "Probe Execution Receipt", "t5 title=" + s5.lxTitle);
   assert(s5.lxProv === "local_fallback", "t5 prov=" + s5.lxProv);
@@ -2717,6 +2743,91 @@ def test_transient_429_sqlite_contention_recovers_via_fenced_release_not_stuck_s
         assert send_calls == 2
         assert app.state.store.get_delivery("wh_429_cont_1")["status"] == "delivered"
         assert orig_release("wh_429_cont_1", lease_token=app.state.store.get_delivery("wh_429_cont_1")["lease_token"]) is False
+
+
+def test_barrier_timeout_under_sqlite_contention_never_strands_sending_and_retries_once(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=0.8)
+
+    send_calls = 0
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5, idempotency_key=None):
+        nonlocal send_calls
+        send_calls += 1
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    writer_locked = threading.Event()
+    release_writer = threading.Event()
+
+    def hold_writer():
+        conn = sqlite3.connect(cfg.db_path, timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            writer_locked.set()
+            release_writer.wait(timeout=3.0)
+            conn.commit()
+        finally:
+            conn.close()
+
+    orig_barrier = app.state.store.acquire_send_barrier
+    barrier_contend_once = [True]
+
+    def blocking_barrier(*args, **kwargs):
+        if barrier_contend_once[0]:
+            barrier_contend_once[0] = False
+            t = threading.Thread(target=hold_writer, daemon=True)
+            t.start()
+            assert writer_locked.wait(timeout=1.0)
+        return orig_barrier(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "acquire_send_barrier", blocking_barrier)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_barrier_cont",
+        "direction": "inbound",
+        "chat": {"id": "chat_barrier_cont", "is_group": False},
+        "sender_handle": {"handle": "+14155550188"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "id_bar_1", now, raw)
+
+    with TestClient(app) as client:
+        # 1. SQLite writer lock held across acquire_send_barrier -> _bounded times out (503) with 0 outbound sends
+        r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r1.status_code == 503
+        assert send_calls == 0
+
+        # Release writer lock -> scheduled recovery transitions row to 'failed_transient' (NEVER stuck 'sending')
+        release_writer.set()
+        deadline_w = time.monotonic() + 2.0
+        row = None
+        while time.monotonic() < deadline_w:
+            row = app.state.store.get_delivery("id_bar_1")
+            if row and row["status"] == "failed_transient":
+                break
+            time.sleep(0.05)
+        assert row is not None and row["status"] == "failed_transient"
+
+        # 2. Stale/late barrier cannot overwrite 'failed_transient' back to 'sending'
+        assert orig_barrier(
+            "id_bar_1",
+            lease_token=row["lease_token"],
+            chat_key="linq:chat_barrier_cont",
+        ) == "lease_lost"
+        assert app.state.store.get_delivery("id_bar_1")["status"] == "failed_transient"
+
+        # 3. Legitimate Linq retry delivers cleanly once and reaches 'delivered'
+        r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r2.status_code == 200
+        assert send_calls == 1
+        assert app.state.store.get_delivery("id_bar_1")["status"] == "delivered"
 
 
 

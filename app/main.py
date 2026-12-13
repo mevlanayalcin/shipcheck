@@ -40,7 +40,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.14"
+APP_VERSION = "1.2.15"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -484,6 +484,7 @@ def create_app(
         reply_saved = False
         send_started = False
         send_confirmed_transient = False
+        barrier_cancel = threading.Event()
 
         try:
             opt_out_chat = extract_opt_out_chat_id(payload)
@@ -641,9 +642,13 @@ def create_app(
                     chat_key=chat_key,
                     reply_text=reply_text,
                     intent=intent,
+                    cancel_event=barrier_cancel,
                 ),
                 cap=FINALIZE_RESERVE,
             )
+            if barrier == "cancelled":
+                _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                raise HTTPException(status_code=503, detail="Webhook send barrier cancelled")
             if barrier == "lease_lost":
                 raise HTTPException(status_code=503, detail="Webhook delivery lease lost before send")
             if barrier == "opted_out":
@@ -752,49 +757,76 @@ def create_app(
         except HTTPException:
             raise
         except (asyncio.TimeoutError, sqlite3.OperationalError):
+            barrier_cancel.set()
             if send_confirmed_transient:
                 _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
             elif not send_started:
-                try:
-                    if reply_saved:
-                        await asyncio.wait_for(
-                            asyncio.to_thread(
-                                store.release_delivery_transient,
-                                webhook_id,
-                                lease_token=lease_token,
-                                reply_text=reply_text,
-                                intent=intent,
-                            ),
-                            timeout=0.1,
+                if reply_saved:
+                    released = False
+                    try:
+                        released = bool(
+                            await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    store.release_delivery_transient,
+                                    webhook_id,
+                                    lease_token=lease_token,
+                                    reply_text=reply_text,
+                                    intent=intent,
+                                ),
+                                timeout=0.1,
+                            )
                         )
-                    else:
-                        await asyncio.wait_for(
-                            asyncio.to_thread(
-                                store.clear_delivery_claim,
-                                webhook_id,
-                                lease_token=lease_token,
-                            ),
-                            timeout=0.1,
+                    except Exception:
+                        released = False
+                    if not released:
+                        _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                else:
+                    cleared = False
+                    try:
+                        cleared = bool(
+                            await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    store.clear_delivery_claim,
+                                    webhook_id,
+                                    lease_token=lease_token,
+                                ),
+                                timeout=0.1,
+                            )
                         )
-                except Exception:
-                    pass
+                    except Exception:
+                        cleared = False
+                    if not cleared:
+                        _schedule_claim_reconcile(webhook_id, lease_token)
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded")
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception) as exc:
+            barrier_cancel.set()
             if send_confirmed_transient:
                 _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
                 raise
             if send_started:
                 # Outbound send may already have been accepted; keep terminal 'sending' state to avoid duplicate resend.
                 raise
-            if reply_saved:
-                store.release_delivery_transient(
-                    webhook_id,
-                    lease_token=lease_token,
-                    reply_text=reply_text,
-                    intent=intent,
-                )
-            else:
-                store.clear_delivery_claim(webhook_id, lease_token=lease_token)
+            if isinstance(exc, asyncio.CancelledError):
+                if reply_saved:
+                    _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                else:
+                    _schedule_claim_reconcile(webhook_id, lease_token)
+                raise
+            try:
+                if reply_saved:
+                    store.release_delivery_transient(
+                        webhook_id,
+                        lease_token=lease_token,
+                        reply_text=reply_text,
+                        intent=intent,
+                    )
+                else:
+                    store.clear_delivery_claim(webhook_id, lease_token=lease_token)
+            except Exception:
+                if reply_saved:
+                    _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                else:
+                    _schedule_claim_reconcile(webhook_id, lease_token)
             raise
 
         telemetry_status = _schedule_telemetry(sender_handle or chat_id_raw, intent)

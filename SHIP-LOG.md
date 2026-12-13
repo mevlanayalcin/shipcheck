@@ -1,13 +1,13 @@
 # ShipCheck — Ship Log
 
-## v1.2.14 (2026-12-13 — Operator-Handoff Release)
+## v1.2.15 (2026-12-13 — Operator-Handoff Release)
 - **Shipped & Verified Live (`https://shipcheck.188-42-81-83.sslip.io`):**
   - FastAPI service + zero-login-wall companion UI (`GET /`, `/og.svg`, `/api/health`, `/api/turns`, `POST /api/brain`, `POST /webhooks/linq`)
   - Multi-turn web auditor & CLI-style commands (`START`, `HELP`, `<url>`, `FIX`, `COMPARE <url2>`, `HEADERS`, `SSL`, `LINKS`)
   - Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) live inference with `{ model, latencyMs, tokensPerSec }` runtime telemetry (`audit`, `FIX`, `COMPARE` verified non-fallback)
   - SSRF/IP-pinning probe (`provider: local_fallback` sanitized subprocess active now; `luxor-ai 1.12.0` SDK path mocked/tested with automatic `local_fallback` recovery and `probe_ok`-gated UI receipts + stale reset on `FIX`; live Cloud VM pending operator activation)
-  - Linq Partner API v3 webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc`) with Standard Webhooks (`whsec_` + 300s replay guard), `256KB`/`64KB` HTTP `413` caps, SQLite lease fencing, atomic opt-out/send barrier, pre/post-COMMIT claim reconciliation, and lease-fenced `429`/transient contention recovery (physical iPhone SMS round-trip from `+90•••3640` pending operator send; `linq_inbound_verified=false`)
-  - Offline test suite (`59 passed`): enforced via OS kernel `seccomp-bpf` (`AF_INET`/`AF_INET6` denied across clean-env Python `-I` and native binaries like `curl`) + Node.js UI harness verifying `renderLuxor` & `submitBrain`
+  - Linq Partner API v3 webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc`) with Standard Webhooks (`whsec_` + 300s replay guard), `256KB`/`64KB` HTTP `413` caps, SQLite lease fencing, status-fenced atomic opt-out/send barrier + contention recovery, pre/post-COMMIT claim reconciliation, lease-fenced contention recovery for confirmed transient `429` / pre-send connect errors, and duplicate-safe `5xx` -> `ambiguous_timeout` with no resend (physical iPhone SMS round-trip from `+90•••3640` pending operator send; `linq_inbound_verified=false`)
+  - Offline test suite (`60 passed`): enforced via OS kernel `seccomp-bpf` (`AF_INET`/`AF_INET6` + non-native arch + x32 ABI denied across clean-env Python `-I` and native binaries like `curl`) + Node.js UI harness verifying `renderLuxor` & `submitBrain`
 - **Telemetry Disclosure:**
   - Single counted `channel="linq"` telemetry event (`real_users: 1`, `probe_verify`) is synthetic verification telemetry only and excluded from organic adoption counts.
 

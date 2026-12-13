@@ -44,23 +44,39 @@ def _install_kernel_egress_seccomp() -> None:
 
     bpf_ld_w_abs = 0x20
     bpf_jmp_jeq_k = 0x15
+    bpf_jmp_jge_k = 0x35
     bpf_ret_k = 0x06
     seccomp_ret_allow = 0x7FFF0000
     seccomp_ret_errno_eperm = 0x00050001  # EPERM == 1
 
     # struct seccomp_data offsets: nr=0, arch=4, args[0]=16
-    prog = [
-        (bpf_ld_w_abs, 0, 0, 4),                          # A = arch
-        (bpf_jmp_jeq_k, 0, 7, audit_arch),                # if arch != host -> allow (skip to idx 9)
-        (bpf_ld_w_abs, 0, 0, 0),                          # A = nr
-        (bpf_jmp_jeq_k, 1, 0, sys_socket),                # if socket() -> check domain (idx 5)
-        (bpf_jmp_jeq_k, 0, 4, sys_socketpair),            # if socketpair() -> check domain else allow (idx 9)
-        (bpf_ld_w_abs, 0, 0, 16),                         # A = domain (args[0])
-        (bpf_jmp_jeq_k, 1, 0, socket.AF_INET),            # if AF_INET -> deny (idx 8)
-        (bpf_jmp_jeq_k, 0, 1, socket.AF_INET6),           # if AF_INET6 -> deny (idx 8) else allow (idx 9)
-        (bpf_ret_k, 0, 0, seccomp_ret_errno_eperm),       # EPERM
-        (bpf_ret_k, 0, 0, seccomp_ret_allow),             # ALLOW
-    ]
+    if arch in {"x86_64", "amd64"}:
+        prog = [
+            (bpf_ld_w_abs, 0, 0, 4),                          # 0: A = arch
+            (bpf_jmp_jeq_k, 0, 7, audit_arch),                # 1: arch != x86_64 -> 9 (DENY EPERM)
+            (bpf_ld_w_abs, 0, 0, 0),                          # 2: A = nr
+            (bpf_jmp_jge_k, 5, 0, 0x40000000),                # 3: nr >= x32 bit -> 9 (DENY EPERM)
+            (bpf_jmp_jeq_k, 1, 0, sys_socket),                # 4: nr == socket -> 6 else 5
+            (bpf_jmp_jeq_k, 0, 4, sys_socketpair),            # 5: nr == socketpair -> 6 else 10 (ALLOW)
+            (bpf_ld_w_abs, 0, 0, 16),                         # 6: A = domain (args[0])
+            (bpf_jmp_jeq_k, 1, 0, socket.AF_INET),            # 7: AF_INET -> 9 (DENY) else 8
+            (bpf_jmp_jeq_k, 0, 1, socket.AF_INET6),           # 8: AF_INET6 -> 9 (DENY) else 10 (ALLOW)
+            (bpf_ret_k, 0, 0, seccomp_ret_errno_eperm),       # 9: EPERM
+            (bpf_ret_k, 0, 0, seccomp_ret_allow),             # 10: ALLOW
+        ]
+    else:
+        prog = [
+            (bpf_ld_w_abs, 0, 0, 4),                          # 0: A = arch
+            (bpf_jmp_jeq_k, 0, 6, audit_arch),                # 1: arch != host -> 8 (DENY EPERM)
+            (bpf_ld_w_abs, 0, 0, 0),                          # 2: A = nr
+            (bpf_jmp_jeq_k, 1, 0, sys_socket),                # 3: nr == socket -> 5 else 4
+            (bpf_jmp_jeq_k, 0, 4, sys_socketpair),            # 4: nr == socketpair -> 5 else 9 (ALLOW)
+            (bpf_ld_w_abs, 0, 0, 16),                         # 5: A = domain (args[0])
+            (bpf_jmp_jeq_k, 1, 0, socket.AF_INET),            # 6: AF_INET -> 8 (DENY) else 7
+            (bpf_jmp_jeq_k, 0, 1, socket.AF_INET6),           # 7: AF_INET6 -> 8 (DENY) else 9 (ALLOW)
+            (bpf_ret_k, 0, 0, seccomp_ret_errno_eperm),       # 8: EPERM
+            (bpf_ret_k, 0, 0, seccomp_ret_allow),             # 9: ALLOW
+        ]
     raw_prog = b"".join(struct.pack("HBBI", code, jt, jf, k) for code, jt, jf, k in prog)
     buf = ctypes.create_string_buffer(raw_prog)
 

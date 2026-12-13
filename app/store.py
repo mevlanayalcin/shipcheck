@@ -338,42 +338,61 @@ class Store:
         chat_key: str,
         reply_text: str | None = None,
         intent: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
-        """Atomically verify lease ownership and non-opt-out before transitioning to 'sending'."""
+        """Atomically verify lease ownership, pre-send status, and non-opt-out before transitioning to 'sending'."""
         if not webhook_id or not lease_token:
             return "lease_lost"
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled"
         now_ts = time.time()
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            drow = conn.execute(
-                "SELECT lease_token FROM webhook_deliveries WHERE webhook_id = ?",
-                (webhook_id,),
-            ).fetchone()
-            if not drow or drow["lease_token"] != lease_token:
-                return "lease_lost"
-            crow = conn.execute("SELECT opted_out FROM chats WHERE chat_id = ?", (chat_key,)).fetchone()
-            if crow and crow["opted_out"]:
-                conn.execute(
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if cancel_event is not None and cancel_event.is_set():
+                    conn.rollback()
+                    return "cancelled"
+                drow = conn.execute(
+                    "SELECT lease_token, status FROM webhook_deliveries WHERE webhook_id = ?",
+                    (webhook_id,),
+                ).fetchone()
+                if not drow or drow["lease_token"] != lease_token or drow["status"] not in {"in_flight", "pending_reply"}:
+                    conn.rollback()
+                    return "lease_lost"
+                crow = conn.execute("SELECT opted_out FROM chats WHERE chat_id = ?", (chat_key,)).fetchone()
+                if crow and crow["opted_out"]:
+                    cur_opt = conn.execute(
+                        """
+                        UPDATE webhook_deliveries
+                        SET status = 'opt_out', updated_at = ?
+                        WHERE webhook_id = ? AND lease_token = ? AND status IN ('in_flight', 'pending_reply')
+                        """,
+                        (now_ts, webhook_id, lease_token),
+                    )
+                    if cur_opt.rowcount != 1:
+                        conn.rollback()
+                        return "lease_lost"
+                    return "opted_out"
+                if cancel_event is not None and cancel_event.is_set():
+                    conn.rollback()
+                    return "cancelled"
+                cur = conn.execute(
                     """
                     UPDATE webhook_deliveries
-                    SET status = 'opt_out', updated_at = ?
-                    WHERE webhook_id = ? AND lease_token = ?
+                    SET status = 'sending',
+                        reply_text = COALESCE(?, reply_text),
+                        intent = COALESCE(?, intent),
+                        updated_at = ?
+                    WHERE webhook_id = ? AND lease_token = ? AND status IN ('in_flight', 'pending_reply')
                     """,
-                    (now_ts, webhook_id, lease_token),
+                    (reply_text, intent, now_ts, webhook_id, lease_token),
                 )
-                return "opted_out"
-            conn.execute(
-                """
-                UPDATE webhook_deliveries
-                SET status = 'sending',
-                    reply_text = COALESCE(?, reply_text),
-                    intent = COALESCE(?, intent),
-                    updated_at = ?
-                WHERE webhook_id = ? AND lease_token = ?
-                """,
-                (reply_text, intent, now_ts, webhook_id, lease_token),
-            )
-            return "acquired"
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return "lease_lost"
+                return "acquired"
 
     def is_opted_out(self, chat_id: str) -> bool:
         with self._lock, self._connect() as conn:
