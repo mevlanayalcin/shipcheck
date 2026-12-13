@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.18"
+    assert r_health.json()["version"] == "1.2.19"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2255,41 +2255,30 @@ def test_child_subprocess_external_network_is_blocked_in_offline_suite():
         )
         assert proc_x32.returncode == 0, f"stdout={proc_x32.stdout} stderr={proc_x32.stderr}"
 
-    # 7. Discriminating TSYNC test: pre-existing sibling thread observes a NEW errno (EACCES=13) on AF_NETLINK
+    # 7. Discriminating TSYNC test calling actual conftest._install_kernel_egress_seccomp(deny_errno=EACCES)
+    import pathlib
+    tests_dir = str(pathlib.Path(__file__).resolve().parent)
     tsync_script = (
-        "import ctypes, errno, platform, socket, struct, sys, threading\n"
-        "arch = platform.machine().lower()\n"
-        "audit_arch, sys_socket, sys_seccomp = (0xC000003E, 41, 317) if arch in ('x86_64', 'amd64') else (0xC00000B7, 198, 277)\n"
+        f"import errno, socket, sys, threading\nsys.path.insert(0, {tests_dir!r})\n"
+        "import conftest\n"
         "ready = threading.Event(); go = threading.Event(); res = []\n"
         "def worker():\n"
-        "    s0 = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); s0.close()\n"
+        "    try:\n"
+        "        socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "        res.append(('PRE_OPEN', 0))\n"
+        "    except OSError as exc:\n"
+        "        res.append(('PRE', exc.errno))\n"
         "    ready.set(); go.wait(timeout=3.0)\n"
         "    try:\n"
-        "        s1 = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); s1.close()\n"
-        "        res.append(('OPEN', 0))\n"
+        "        socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "        res.append(('POST_OPEN', 0))\n"
         "    except OSError as exc:\n"
-        "        res.append((type(exc).__name__, exc.errno))\n"
+        "        res.append(('POST', exc.errno))\n"
         "t = threading.Thread(target=worker); t.start(); assert ready.wait(timeout=2.0)\n"
-        "prog = [\n"
-        "    (0x20, 0, 0, 4),\n"
-        "    (0x15, 0, 5, audit_arch),\n"
-        "    (0x20, 0, 0, 0),\n"
-        "    (0x15, 0, 3, sys_socket),\n"
-        "    (0x20, 0, 0, 16),\n"
-        "    (0x15, 0, 1, socket.AF_NETLINK),\n"
-        "    (0x06, 0, 0, 0x00050000 | errno.EACCES),\n"
-        "    (0x06, 0, 0, 0x7FFF0000),\n"
-        "]\n"
-        "raw = b''.join(struct.pack('HBBI', *ins) for ins in prog)\n"
-        "buf = ctypes.create_string_buffer(raw)\n"
-        "class F(ctypes.Structure):\n"
-        "    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]\n"
-        "fp = F(len(prog), ctypes.addressof(buf))\n"
-        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
-        "assert libc.prctl(38, 1, 0, 0, 0) == 0\n"
-        "assert libc.syscall(sys_seccomp, 1, 1, ctypes.byref(fp)) == 0\n"
+        "conftest._SECCOMP_INSTALLED = False\n"
+        "conftest._install_kernel_egress_seccomp(deny_errno=errno.EACCES)\n"
         "go.set(); t.join(timeout=2.0)\n"
-        "print(res); sys.exit(0 if res == [('PermissionError', errno.EACCES)] else 2)"
+        "print(res); sys.exit(0 if res == [('PRE', errno.EPERM), ('POST', errno.EACCES)] else 2)"
     )
     proc_tsync = subprocess.run(
         [sys.executable, "-I", "-c", tsync_script],
@@ -3069,6 +3058,51 @@ def test_probe_body_read_failure_returns_ok_false(capsys):
     assert res2["ok"] is False and res2["score"] == 0
     assert "Incomplete response body" in res2["error"]
 
+    # Content-Length > 250000 cap with premature EOF (100 bytes read) also fails cleanly
+    class OverCapTruncatedResp(BodyTimeoutResp):
+        headers = {"Content-Type": "text/html", "Content-Length": "400000"}
+
+        def read(self, n=-1):
+            return b"<html>" * 16
+
+    res3 = run_probe_with_fake_resp(OverCapTruncatedResp())
+    assert res3["ok"] is False and res3["score"] == 0
+    assert "250000" in res3["error"]
+
+    # HTTPError (404) with premature EOF vs Content-Length fails with ok=False
+    class FakeErrOpener:
+        def open(self, req, timeout=None):
+            import io
+            from urllib.error import HTTPError
+            from email.message import Message
+
+            hdrs = Message()
+            hdrs["Content-Length"] = "500"
+            return (_ for _ in ()).throw(
+                HTTPError("https://example.com/", 404, "Not Found", hdrs, io.BytesIO(b"short_404"))
+            )
+
+    ns = {"__name__": "__main__"}
+    import sys as _sys
+    import urllib.request as _ur
+    orig_bo = _ur.build_opener
+    orig_argv = _sys.argv
+    orig_exit = _sys.exit
+    _ur.build_opener = lambda *a, **kw: FakeErrOpener()
+    _sys.argv = ["probe", base64.b64encode(b"https://example.com").decode("ascii")]
+    capsys.readouterr()
+    try:
+        exec(PROBE_SCRIPT, ns)
+    except SystemExit:
+        pass
+    finally:
+        _ur.build_opener = orig_bo
+        _sys.argv = orig_argv
+        _sys.exit = orig_exit
+    res4 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert res4["ok"] is False and res4["score"] == 0
+    assert "Incomplete response body" in res4["error"]
+
 
 def test_durable_transient_journal_prevents_premature_duplicate_and_survives_restart(tmp_path, monkeypatch):
     import sqlite3
@@ -3271,6 +3305,145 @@ def test_concurrent_retry_during_active_send_gets_503_then_recovers_after_429(tm
         assert r_retry.status_code == 200
         assert send_calls == 2
         assert app.state.store.get_delivery("id_ovl_1")["status"] == "delivered"
+
+
+def test_lease_isolated_journal_prevents_stale_overwrite_and_shared_store_active_send_returns_503(tmp_path):
+    from app.store import Store
+
+    db_file = str(tmp_path / "shared_active.db")
+    s1 = Store(db_file)
+    s2 = Store(db_file)  # Completely separate Store instance (empty in-memory _active_sends)
+
+    # 1. Lease-isolated journal: stale lease write after newer lease MUST NOT clobber newer journal entry
+    _, _, tok_new = s1.claim_delivery("id_iso_1", lease_token="tok_new")
+    s1.record_durable_outcome("id_iso_1", lease_token="tok_new", status="delivered", reply_text="New reply", intent="start")
+    s1.record_durable_outcome("id_iso_1", lease_token="tok_old", status="failed_transient", reply_text="Stale reply", intent="start")
+    assert s1._read_durable_outcome("id_iso_1", "tok_new")["status"] == "delivered"
+    assert s1.reconcile_durable_outcome("id_iso_1") is True
+    assert s1.get_delivery("id_iso_1")["status"] == "delivered"
+    assert s1.get_delivery("id_iso_1")["reply_text"] == "New reply"
+    assert list(s1._outcomes_dir.glob("*.json")) == []
+
+    # 2. Cross-Store shared active_until: s2 sees active sending owned by s1 and returns 'in_flight' (503)
+    _, _, tok_shr = s1.claim_delivery("id_shr_1", lease_token="tok_shr")
+    assert s1.acquire_send_barrier("id_shr_1", lease_token=tok_shr, chat_key="linq:c_shr", active_send_ttl_sec=4.0) == "acquired"
+    st_active, _, _ = s2.claim_delivery("id_shr_1", lease_token="tok_retry")
+    assert st_active == "in_flight"
+
+    # Once active lease cleared (e.g. cancelled mid-send leaving terminal sending), s2 sees terminal (no resend)
+    s1.clear_active_send_lease("id_shr_1", tok_shr)
+    st_term, _, _ = s2.claim_delivery("id_shr_1", lease_token="tok_retry2")
+    assert st_term == "terminal"
+
+
+def test_journal_write_oserror_falls_back_to_fenced_sqlite_recovery_without_premature_duplicate(tmp_path, monkeypatch):
+    import sqlite3
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    send_calls = 0
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            return {"sent": False, "status_code": 429, "transient": True, "ambiguous": False, "body": "429"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+    monkeypatch.setattr(
+        app.state.store,
+        "record_durable_outcome",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    orig_release = app.state.store.release_delivery_transient
+    fail_rel = [True]
+
+    def fail_first_release(*args, **kwargs):
+        if fail_rel[0]:
+            fail_rel[0] = False
+            raise sqlite3.OperationalError("busy")
+        return orig_release(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "release_delivery_transient", fail_first_release)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_jerr_1",
+        "direction": "inbound",
+        "chat": {"id": "chat_jerr_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550152"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "id_jerr_1", now, raw)
+
+    with TestClient(app) as client:
+        r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r1.status_code == 503
+
+        # Retry succeeds (no premature 200 duplicate even when durable disk journal failed!)
+        r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r2.status_code == 200
+        assert r2.json().get("duplicate") is not True
+        assert send_calls == 2
+        assert app.state.store.get_delivery("id_jerr_1")["status"] == "delivered"
+
+
+def test_contended_read_timeout_finalization_converges_to_ambiguous_timeout_without_resend(tmp_path, monkeypatch):
+    import sqlite3
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    send_calls = 0
+
+    async def mock_send_read_timeout(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        nonlocal send_calls
+        send_calls += 1
+        return {"sent": False, "status_code": 0, "transient": False, "ambiguous": True, "error": "ReadTimeout"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send_read_timeout)
+    monkeypatch.setattr(
+        app.state.store,
+        "record_durable_outcome",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("journal unavailable")),
+    )
+    orig_save = app.state.store.save_delivery
+    contend_once = [True]
+
+    def contend_ambig(webhook_id, status, **kwargs):
+        if status == "ambiguous_timeout" and contend_once[0]:
+            contend_once[0] = False
+            raise sqlite3.OperationalError("contended read-timeout finalize")
+        return orig_save(webhook_id, status, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "save_delivery", contend_ambig)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_rto_cont",
+        "direction": "inbound",
+        "chat": {"id": "chat_rto_cont", "is_group": False},
+        "sender_handle": {"handle": "+14155550153"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "id_rto_1", now, raw)
+
+    with TestClient(app) as client:
+        r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r1.status_code == 200 and r1.json()["ambiguous_send"] is True
+        deadline_w = time.monotonic() + 2.0
+        while time.monotonic() < deadline_w:
+            if app.state.store.get_delivery("id_rto_1")["status"] == "ambiguous_timeout":
+                break
+            time.sleep(0.05)
+        assert app.state.store.get_delivery("id_rto_1")["status"] == "ambiguous_timeout"
+        r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r2.status_code == 200 and r2.json()["duplicate"] is True
+        assert send_calls == 1
 
 
 

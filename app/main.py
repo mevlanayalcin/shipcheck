@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -39,8 +40,9 @@ from .telemetry import ping_user_telemetry
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.18"
+APP_VERSION = "1.2.19"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -395,28 +397,42 @@ def create_app(
     def _schedule_claim_reconcile(wh_id: str, token: str) -> None:
         _schedule_bg_reconcile(lambda: store.clear_delivery_claim(wh_id, lease_token=token))
 
+    def _try_record_outcome(
+        wh_id: str,
+        token: str,
+        outcome_status: str,
+        reply_val: str | None,
+        intent_val: str | None,
+    ) -> None:
+        try:
+            store.record_durable_outcome(
+                wh_id,
+                lease_token=token,
+                status=outcome_status,
+                reply_text=reply_val,
+                intent=intent_val,
+            )
+        except Exception as exc:
+            logger.warning("Durable outcome journal write failed (%s): %s", wh_id, exc)
+
     def _schedule_transient_release(
         wh_id: str,
         token: str,
         reply_val: str | None,
         intent_val: str | None,
     ) -> None:
-        store.record_durable_outcome(
-            wh_id,
-            lease_token=token,
-            status="failed_transient",
-            reply_text=reply_val,
-            intent=intent_val,
-        )
+        store.mark_transient_pending(wh_id, token, reply_val, intent_val)
+        _try_record_outcome(wh_id, token, "failed_transient", reply_val, intent_val)
 
         def _run_transient() -> None:
             if not store.reconcile_durable_outcome(wh_id):
-                store.release_delivery_transient(
+                if store.release_delivery_transient(
                     wh_id,
                     lease_token=token,
                     reply_text=reply_val,
                     intent=intent_val,
-                )
+                ):
+                    store.clear_durable_outcome(wh_id, lease_token=token)
 
         _schedule_bg_reconcile(_run_transient)
 
@@ -427,13 +443,7 @@ def create_app(
         reply_val: str | None,
         intent_val: str | None,
     ) -> None:
-        store.record_durable_outcome(
-            wh_id,
-            lease_token=token,
-            status=outcome_status,
-            reply_text=reply_val,
-            intent=intent_val,
-        )
+        _try_record_outcome(wh_id, token, outcome_status, reply_val, intent_val)
 
         def _run_outcome() -> None:
             if not store.reconcile_durable_outcome(wh_id):
@@ -675,6 +685,7 @@ def create_app(
 
             store.begin_active_send(webhook_id, lease_token)
             active_send_registered = True
+            active_ttl = min(5.0, max(1.0, (e2e_deadline - time.monotonic()) + 0.5))
             barrier = await _bounded(
                 asyncio.to_thread(
                     store.acquire_send_barrier,
@@ -684,6 +695,7 @@ def create_app(
                     reply_text=reply_text,
                     intent=intent,
                     cancel_event=barrier_cancel,
+                    active_send_ttl_sec=active_ttl,
                 ),
                 cap=FINALIZE_RESERVE,
             )
@@ -719,13 +731,8 @@ def create_app(
 
             if send_status.get("transient"):
                 send_confirmed_transient = True
-                store.record_durable_outcome(
-                    webhook_id,
-                    lease_token=lease_token,
-                    status="failed_transient",
-                    reply_text=reply_text,
-                    intent=intent,
-                )
+                store.mark_transient_pending(webhook_id, lease_token, reply_text, intent)
+                _try_record_outcome(webhook_id, lease_token, "failed_transient", reply_text, intent)
                 try:
                     ok_rel = await asyncio.wait_for(
                         asyncio.to_thread(
@@ -739,6 +746,8 @@ def create_app(
                     )
                     if ok_rel:
                         store.clear_durable_outcome(webhook_id, lease_token=lease_token)
+                    else:
+                        _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
                 except asyncio.CancelledError:
                     _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
                     raise
@@ -772,13 +781,7 @@ def create_app(
                 final_status = "delivered"
                 final_resp = None
 
-            store.record_durable_outcome(
-                webhook_id,
-                lease_token=lease_token,
-                status=final_status,
-                reply_text=reply_text,
-                intent=intent,
-            )
+            _try_record_outcome(webhook_id, lease_token, final_status, reply_text, intent)
             try:
                 ok_fin = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -807,15 +810,15 @@ def create_app(
             barrier_cancel.set()
             if send_confirmed_transient:
                 _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+            elif send_started:
+                try:
+                    store.clear_active_send_lease(webhook_id, lease_token)
+                except Exception:
+                    pass
             elif not send_started:
                 if reply_saved:
-                    store.record_durable_outcome(
-                        webhook_id,
-                        lease_token=lease_token,
-                        status="failed_transient",
-                        reply_text=reply_text,
-                        intent=intent,
-                    )
+                    store.mark_transient_pending(webhook_id, lease_token, reply_text, intent)
+                    _try_record_outcome(webhook_id, lease_token, "failed_transient", reply_text, intent)
                     released = False
                     try:
                         released = bool(
@@ -861,6 +864,10 @@ def create_app(
                 raise
             if send_started:
                 # Outbound send may already have been accepted; keep terminal 'sending' state to avoid duplicate resend.
+                try:
+                    store.clear_active_send_lease(webhook_id, lease_token)
+                except Exception:
+                    pass
                 raise
             if isinstance(exc, asyncio.CancelledError):
                 if reply_saved:

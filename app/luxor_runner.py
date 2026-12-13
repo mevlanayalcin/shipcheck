@@ -180,6 +180,15 @@ headers_lower = {}
 raw_body = b""
 fetch_err = None
 
+def _read_checked_body(fp, hdrs, cap):
+    data = fp.read(cap)
+    cl_hdr = hdrs.get("content-length", "").strip()
+    if cl_hdr.isdigit():
+        expected = min(int(cl_hdr), cap)
+        if len(data) < expected:
+            return data, f"Incomplete response body ({len(data)}/{expected} bytes)"
+    return data, None
+
 try:
     fetch_timeout = min(4.5, max(0.5, probe_deadline - time.monotonic()))
     with opener.open(req, timeout=fetch_timeout) as resp:
@@ -187,10 +196,7 @@ try:
         status_code = getattr(resp, "status", 200)
         final_url = resp.geturl()
         headers_lower = {k.lower(): v for k, v in resp.headers.items()}
-        raw_body = resp.read(250000)
-        cl_hdr = headers_lower.get("content-length", "").strip()
-        if cl_hdr.isdigit() and int(cl_hdr) <= 250000 and len(raw_body) < int(cl_hdr):
-            fetch_err = f"Incomplete response body ({len(raw_body)}/{cl_hdr} bytes)"
+        raw_body, fetch_err = _read_checked_body(resp, headers_lower, 250000)
 except HTTPError as e:
     ttfb_ms = int((time.perf_counter() - t0) * 1000)
     status_code = e.code
@@ -198,7 +204,7 @@ except HTTPError as e:
     headers_lower = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
     if e.fp:
         try:
-            raw_body = e.read(100000)
+            raw_body, fetch_err = _read_checked_body(e, headers_lower, 100000)
         except Exception as re_err:
             fetch_err = f"Incomplete HTTP error body: {re_err}"
     else:
