@@ -259,8 +259,9 @@ def test_linq_webhook_security_dedup_echo_and_redaction(tmp_path):
     assert r_stop.status_code == 200
     assert r_stop.json()["ignored"] is True
 
-    # 7. PII redaction in GET /api/turns
-    turns = client.get("/api/turns").json()["turns"]
+    # 7. PII redaction & session isolation in GET /api/turns
+    assert client.get("/api/turns").json()["turns"] == []
+    turns = app.state.store.recent_turns(limit=5, chat_id="linq:chat_99")
     assert len(turns) == 1
     assert "4155559876" not in turns[0]["user_msg"]
     assert "founder@demo.io" not in turns[0]["user_msg"]
@@ -305,3 +306,110 @@ def test_pii_and_telemetry_helpers():
     h2 = hash_person_id("+14155550199", "salt1")
     assert h1 == h2
     assert h1.startswith("u_") and len(h1) == 26
+
+
+def test_ssrf_ipv4_mapped_decimal_octal_and_cgnat(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    obfuscated = [
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::1]/",
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://0177.0.0.1/",
+        "http://100.64.0.1/",
+        "http://172.16.0.5/",
+    ]
+    for target in obfuscated:
+        r = client.post("/api/brain", json={"message": target, "session_id": "ssrf"})
+        assert r.status_code == 200
+        assert r.json()["intent"] == "invalid_url", f"Failed to block {target}: {r.json()}"
+
+
+def test_probe_script_blocks_ssrf_redirects_and_pins_ip():
+    from app.luxor_runner import PROBE_SCRIPT, _run_probe_locally
+
+    # Direct local probe execution on forbidden targets must refuse before connecting
+    for bad_url in ["http://127.0.0.1:8090/", "http://169.254.169.254/latest/meta-data", "http://10.0.0.1/"]:
+        out, _, rc = _run_probe_locally(bad_url, timeout_sec=4.0)
+        assert rc == 0
+        assert out["ok"] is False
+
+    # Validate CountingRedirect + _resolve_and_pin extracted from PROBE_SCRIPT
+    # Slice the helper definitions before execution block (`parsed0 = urlparse(url)`)
+    helper_src = PROBE_SCRIPT.split("parsed0 = urlparse(url)")[0]
+    ns: dict = {"__name__": "probe_helpers"}
+    import sys as _sys
+    orig_argv = _sys.argv
+    _sys.argv = ["probe", base64.b64encode(b"https://example.com").decode("ascii")]
+    try:
+        exec(helper_src, ns)
+    finally:
+        _sys.argv = orig_argv
+
+    from urllib.error import URLError
+    from urllib.request import Request
+
+    redir = ns["CountingRedirect"]()
+    dummy_req = Request("https://example.com")
+    for hop in [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5/internal",
+        "http://[::ffff:127.0.0.1]/",
+        "file:///etc/passwd",
+    ]:
+        with pytest.raises(URLError):
+            redir.redirect_request(dummy_req, None, 302, "Found", {}, hop)
+
+    # DNS rebinding / IP pinning: fake getaddrinfo returning a public IP first, then test private IP rejection
+    orig_getaddrinfo = ns["socket"].getaddrinfo
+    try:
+        ns["socket"].getaddrinfo = lambda host, port, **kw: [
+            (2, 1, 6, "", ("93.184.216.34", port)),
+        ]
+        assert ns["_resolve_and_pin"]("rebinding.example", 443) == "93.184.216.34"
+
+        ns["socket"].getaddrinfo = lambda host, port, **kw: [
+            (2, 1, 6, "", ("93.184.216.34", port)),
+            (2, 1, 6, "", ("169.254.169.254", port)),
+        ]
+        with pytest.raises(OSError):
+            ns["_resolve_and_pin"]("rebinding.example", 443)
+    finally:
+        ns["socket"].getaddrinfo = orig_getaddrinfo
+
+
+def test_rate_limiting_on_api_brain(tmp_path):
+    cfg = _make_settings(tmp_path, rate_limit_per_min=3)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    for idx in range(3):
+        r = client.post("/api/brain", json={"message": "START", "session_id": f"rl-{idx}"})
+        assert r.status_code == 200
+
+    r4 = client.post("/api/brain", json={"message": "START", "session_id": "rl-3"})
+    assert r4.status_code == 429
+
+
+def test_turns_strictly_scoped_by_session(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "alice"})
+    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "bob"})
+
+    anon = client.get("/api/turns").json()
+    assert anon["turns"] == []
+    assert anon["scoped"] is True
+
+    alice_turns = client.get("/api/turns?session_id=alice").json()["turns"]
+    bob_turns = client.get("/api/turns?session_id=bob").json()["turns"]
+    other_turns = client.get("/api/turns?session_id=charlie").json()["turns"]
+
+    assert len(alice_turns) == 1 and "demo.example.com" in alice_turns[0]["user_msg"]
+    assert len(bob_turns) == 1 and "stripe.com" in bob_turns[0]["user_msg"]
+    assert other_turns == []
+

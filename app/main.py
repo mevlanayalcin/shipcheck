@@ -5,7 +5,9 @@ from __future__ import annotations
 import html
 import json
 import os
+import threading
 import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -43,6 +45,20 @@ def create_app(
     nebius = NebiusClient(cfg)
     brain = ShipCheckBrain(cfg, store, luxor, nebius)
     started_at = time.time()
+    rate_lock = threading.Lock()
+    rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def _check_rate_limit(request: Request) -> None:
+        fwd = request.headers.get("x-forwarded-for", "")
+        client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+        now = time.monotonic()
+        with rate_lock:
+            q = rate_buckets[client_ip]
+            while q and now - q[0] > 60.0:
+                q.popleft()
+            if len(q) >= cfg.rate_limit_per_min:
+                raise HTTPException(status_code=429, detail="Rate limit exceeded (try again in 60s)")
+            q.append(now)
 
     app = FastAPI(title="ShipCheck", version="1.0.0")
     app.state.settings = cfg
@@ -109,11 +125,15 @@ def create_app(
         )
 
     @app.get("/api/turns")
-    async def turns() -> JSONResponse:
-        return JSONResponse({"turns": store.recent_turns(limit=5)})
+    async def turns(session_id: str = "") -> JSONResponse:
+        sid = session_id.strip()
+        if not sid:
+            return JSONResponse({"turns": [], "scoped": True})
+        return JSONResponse({"turns": store.recent_turns(limit=5, chat_id=f"web:{sid}"), "scoped": True})
 
     @app.post("/api/brain")
-    async def api_brain(req: BrainRequest) -> JSONResponse:
+    async def api_brain(req: BrainRequest, request: Request) -> JSONResponse:
+        _check_rate_limit(request)
         chat_id = f"web:{req.session_id}"
         result = await brain.handle_message(chat_id=chat_id, message=req.message, channel="web")
         return JSONResponse(result)

@@ -32,6 +32,7 @@ class Settings:
     shipmas_telemetry_salt: str
     shipmas_telemetry_project: str
     shipmas_ujs_src: str
+    rate_limit_per_min: int = 20
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
@@ -64,20 +65,23 @@ class Settings:
             shipmas_telemetry_salt=src.get("SHIPMAS_TELEMETRY_SALT", "shipcheck-salt").strip(),
             shipmas_telemetry_project=src.get("SHIPMAS_TELEMETRY_PROJECT", "shipcheck-c20595").strip(),
             shipmas_ujs_src=src.get("SHIPMAS_UJS_SRC", "").strip(),
+            rate_limit_per_min=int(src.get("RATE_LIMIT_PER_MIN", "20")),
         )
 
 
 _DOMAIN_RE = re.compile(
-    r"^(?:https?://)?([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{1,63})+)(?::\d{1,5})?(?:/[^\s]*)?$"
+    r"^(?:https?://)?(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{1,63})+)(?::\d{1,5})?(?:/[^\s]*)?$"
 )
 _BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
+def _is_forbidden_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_forbidden_ip_obj(ip.ipv4_mapped):
+            return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
     return (
         ip.is_private
         or ip.is_loopback
@@ -88,9 +92,33 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return False
+    return _is_forbidden_ip_obj(ip)
+
+
+def _is_non_canonical_numeric_host(host: str) -> bool:
+    """Reject decimal (2130706433), hex (0x7f000001), or octal (0177.0.0.1) IP obfuscations."""
+    if host.isdigit():
+        return True
+    if host.lower().startswith("0x"):
+        return True
+    parts = host.split(".")
+    if all(p.isdigit() or p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts):
+        for p in parts:
+            if p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0") and p.isdigit()):
+                return True
+    return False
+
+
 def normalize_and_validate_url(raw: str, *, resolve_dns: bool = False) -> str:
     """Validate an external HTTP/HTTPS URL and reject private/loopback/metadata targets."""
-    candidate = raw.strip().strip("<>()[].,;\"'")
+    candidate = raw.strip().strip("<>().,;\"'")
+    if candidate.startswith("[") and candidate.endswith("]") and "://" not in candidate:
+        candidate = candidate[1:-1]
     if not candidate:
         raise ValueError("Empty URL.")
 
@@ -107,10 +135,13 @@ def normalize_and_validate_url(raw: str, *, resolve_dns: bool = False) -> str:
     if not host or host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError(f"Refusing internal or local host: {host or 'unknown'}")
 
+    if _is_non_canonical_numeric_host(host):
+        raise ValueError(f"Refusing non-canonical numeric host: {host}")
+
     if _is_forbidden_ip(host):
         raise ValueError(f"Refusing private or loopback IP address: {host}")
 
-    if "." not in host:
+    if "." not in host and ":" not in host:
         raise ValueError(f"Hostname must include a valid domain suffix: {host}")
 
     if resolve_dns:

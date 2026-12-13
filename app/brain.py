@@ -108,6 +108,7 @@ class ShipCheckBrain:
                 "nebius_model": (result.get("nebius") or {}).get("model"),
                 "elapsed_ms": elapsed_ms,
             },
+            chat_id=chat_id,
         )
         return result
 

@@ -21,19 +21,65 @@ from urllib.error import HTTPError, URLError
 
 url = base64.b64decode(sys.argv[1]).decode("utf-8")
 
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+def _is_forbidden_ip_obj(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_forbidden_ip_obj(ip.ipv4_mapped):
+            return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT:
+        return True
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+def _is_non_canonical_host(host):
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "localhost.localdomain", "metadata.google.internal") or h.endswith((".local", ".internal")):
+        return True
+    if h.isdigit() or h.startswith("0x"):
+        return True
+    parts = h.split(".")
+    for p in parts:
+        if p.startswith("0x") or (len(p) > 1 and p.startswith("0") and p.isdigit()):
+            return True
+    return False
+
+def _resolve_and_pin(host, port):
+    if _is_non_canonical_host(host):
+        raise OSError(f"Blocked internal/non-canonical host: {host}")
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        if _is_forbidden_ip_obj(ip):
+            raise OSError(f"Blocked forbidden IP: {host}")
+        return str(ip)
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(host, port or 80, type=socket.SOCK_STREAM)
+    chosen = None
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        ip = ipaddress.ip_address(addr)
+        if _is_forbidden_ip_obj(ip):
+            raise OSError(f"Blocked forbidden resolved IP: {addr}")
+        if chosen is None:
+            chosen = addr
+    if not chosen:
+        raise OSError(f"DNS resolution returned no addresses for {host}")
+    return chosen
+
+_orig_create_connection = socket.create_connection
+def _pinned_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    host, port = address[0], address[1]
+    pinned_ip = _resolve_and_pin(host, port)
+    return _orig_create_connection((pinned_ip, port), timeout, source_address)
+
+socket.create_connection = _pinned_create_connection
+
 def is_bad_ip(host):
     try:
-        infos = socket.getaddrinfo(host, None)
-    except Exception:
+        _resolve_and_pin(host, 443)
         return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-                return True
-        except ValueError:
-            pass
-    return False
+    except Exception:
+        return True
 
 class MetaParser(HTMLParser):
     def __init__(self):
@@ -82,9 +128,13 @@ class CountingRedirect(HTTPRedirectHandler):
         self.redirects = 0
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.redirects += 1
+        if self.redirects > 5:
+            raise URLError("Too many redirects")
         parsed = urlparse(newurl)
-        if parsed.hostname and is_bad_ip(parsed.hostname):
-            raise URLError("Blocked redirect to private IP")
+        if parsed.scheme not in ("http", "https"):
+            raise URLError("Blocked redirect to unsupported scheme")
+        if not parsed.hostname or is_bad_ip(parsed.hostname):
+            raise URLError("Blocked redirect to private or forbidden IP")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 parsed0 = urlparse(url)

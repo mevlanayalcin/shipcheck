@@ -37,6 +37,7 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS turns (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL DEFAULT '',
                     channel TEXT NOT NULL,
                     user_msg TEXT NOT NULL,
                     bot_reply TEXT NOT NULL,
@@ -49,6 +50,10 @@ class Store:
                 );
                 """
             )
+            try:
+                conn.execute("ALTER TABLE turns ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
 
     def mark_webhook_once(self, webhook_id: str) -> bool:
         """Return True if webhook_id is new and recorded; False if duplicate."""
@@ -116,21 +121,24 @@ class Store:
         user_msg: str,
         bot_reply: str,
         meta: dict[str, Any] | None = None,
+        chat_id: str = "",
     ) -> None:
-        """Persist strictly PII-redacted turn for GET /api/turns."""
+        """Persist strictly PII-redacted turn for session-scoped GET /api/turns."""
         clean_user = redact_pii(user_msg)[:500]
         clean_bot = redact_pii(bot_reply)[:1200]
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO turns (channel, user_msg, bot_reply, meta_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (channel, clean_user, clean_bot, json.dumps(meta or {}), time.time()),
+                "INSERT INTO turns (chat_id, channel, user_msg, bot_reply, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (chat_id, channel, clean_user, clean_bot, json.dumps(meta or {}), time.time()),
             )
 
-    def recent_turns(self, limit: int = 5) -> list[dict[str, Any]]:
+    def recent_turns(self, limit: int = 5, chat_id: str | None = None) -> list[dict[str, Any]]:
+        if not chat_id:
+            return []
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, channel, user_msg, bot_reply, meta_json, created_at FROM turns ORDER BY id DESC LIMIT ?",
-                (limit,),
+                "SELECT id, channel, user_msg, bot_reply, meta_json, created_at FROM turns WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                (chat_id, limit),
             ).fetchall()
         out = []
         for r in reversed(rows):
