@@ -232,8 +232,17 @@ async def send_reply(
         "Content-Type": "application/json",
     }
     body = {"message": {"parts": [{"type": "text", "value": text}]}}
+    total_timeout = max(0.2, float(timeout_sec))
+    connect_timeout = min(1.2, max(0.10, total_timeout * 0.4))
+    client_timeout = httpx.Timeout(
+        total_timeout,
+        connect=connect_timeout,
+        read=total_timeout,
+        write=total_timeout,
+        pool=connect_timeout,
+    )
     try:
-        async with httpx.AsyncClient(timeout=max(0.2, timeout_sec)) as client:
+        async with httpx.AsyncClient(timeout=client_timeout) as client:
             if chat_id:
                 safe_chat_id = quote(chat_id, safe="")
                 resp = await client.post(

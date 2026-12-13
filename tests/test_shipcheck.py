@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.15"
+    assert r_health.json()["version"] == "1.2.16"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2828,6 +2828,92 @@ def test_barrier_timeout_under_sqlite_contention_never_strands_sending_and_retri
         assert r2.status_code == 200
         assert send_calls == 1
         assert app.state.store.get_delivery("id_bar_1")["status"] == "delivered"
+
+
+def test_real_delayed_connect_timeout_beats_outer_wait_for_and_retries_once(tmp_path, monkeypatch):
+    import httpx
+
+    cfg = _make_settings(tmp_path, linq_api_key="lq_test", linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=1.6)
+
+    mode = ["slow_connect"]
+    send_calls = 0
+    seen_timeouts: list[httpx.Timeout] = []
+
+    class DelayedTimeoutClient:
+        def __init__(self, *, timeout=None, **kwargs):
+            assert isinstance(timeout, httpx.Timeout)
+            assert timeout.connect is not None
+            assert timeout.read is not None
+            assert timeout.connect < timeout.read
+            assert timeout.connect <= 1.2
+            seen_timeouts.append(timeout)
+            self._timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            nonlocal send_calls
+            send_calls += 1
+            if mode[0] == "slow_connect":
+                await asyncio.sleep(self._timeout.connect)
+                raise httpx.ConnectTimeout("connect deadline elapsed")
+            if mode[0] == "slow_read":
+                await asyncio.sleep(self._timeout.connect + 0.05)
+                raise httpx.ReadTimeout("read deadline elapsed")
+            return type("Resp", (), {"status_code": 200, "text": "{}"})()
+
+    monkeypatch.setattr("app.linq.httpx.AsyncClient", DelayedTimeoutClient)
+
+    now = int(time.time())
+    raw_conn = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_conn_delay",
+        "direction": "inbound",
+        "chat": {"id": "chat_conn_delay", "is_group": False},
+        "sender_handle": {"handle": "+14155550166"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs_conn = _sign_webhook(cfg.linq_webhook_secret, "id_conn_1", now, raw_conn)
+
+    raw_read = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_read_delay",
+        "direction": "inbound",
+        "chat": {"id": "chat_read_delay", "is_group": False},
+        "sender_handle": {"handle": "+14155550166"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs_read = _sign_webhook(cfg.linq_webhook_secret, "id_read_1", now, raw_read)
+
+    with TestClient(app) as client:
+        # 1. Real delayed connect timeout fires BEFORE outer asyncio.wait_for -> 503 failed_transient
+        r1 = client.post("/webhooks/linq", content=raw_conn, headers=hdrs_conn)
+        assert r1.status_code == 503
+        row1 = app.state.store.get_delivery("id_conn_1")
+        assert row1 is not None and row1["status"] == "failed_transient"
+
+        # 2. Retry succeeds once and delivers
+        mode[0] = "ok"
+        r2 = client.post("/webhooks/linq", content=raw_conn, headers=hdrs_conn)
+        assert r2.status_code == 200
+        assert send_calls == 2
+        assert app.state.store.get_delivery("id_conn_1")["status"] == "delivered"
+
+        # 3. Read timeout remains ambiguous_timeout and replay never resends
+        mode[0] = "slow_read"
+        r3 = client.post("/webhooks/linq", content=raw_read, headers=hdrs_read)
+        assert r3.status_code == 200
+        assert r3.json()["ambiguous_send"] is True
+        assert app.state.store.get_delivery("id_read_1")["status"] == "ambiguous_timeout"
+        r3_dup = client.post("/webhooks/linq", content=raw_read, headers=hdrs_read)
+        assert r3_dup.status_code == 200 and r3_dup.json()["duplicate"] is True
+        assert send_calls == 3
+        assert len(seen_timeouts) == 3
 
 
 
