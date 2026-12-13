@@ -1,5 +1,11 @@
 # ShipCheck — Ship Log
 
+## v1.2.22 (2026-12-13 — Live Luxor Agent Cloud Linux VM Activation)
+- **Live Luxor Cloud VM Activated (`luxor_configured=true`, `luxor_live_verified=true`):**
+  - Completed Luxor Agent Cloud onboarding under personal `@mevlanayalcin` (`LUXOR_API_KEY` provisioned on `bedirai-prod-2`, `chmod 600` `.env`).
+  - Verified live `POST /api/brain` execution inside a real Luxor Agent Cloud Linux VM (`provider: "luxor_sandbox"`, `simulated: false`, `probe_ok: true`, real UUID `sandbox_id` and `vm_duration_ms`) paired with live Nebius synthesis (`fallback: false`), automatically promoting `"luxor_live_verified": true`, `"Luxor Sandbox Receipt"`, and `"Verified in live Luxor Linux VM"` across UI and `/api/health`.
+  - Updated docs (`README.md`, `PLAN.md`, `SHIP-LOG.md`) and version (`APP_VERSION = "1.2.22"`, `71 passed` offline tests, `0` gitleaks), preserving honest disclosure that physical iPhone SMS round-trip remains pending (`linq_inbound_verified=false`) and synthetic `probe_verify` telemetry is excluded from organic adoption.
+
 ## v1.2.21 (2026-12-13 — Peer-Feedback Hardened Release)
 - **Completed Peer-Feedback & Iframe Compatibility Fixes (`@ifan` & `@guoxinbo`):**
   - Removed conflicting `X-Frame-Options: DENY` on `ela-caddy` so `Content-Security-Policy: frame-ancestors 'self' https://app.merryshipmas.com` works across all browsers; guarded `localStorage` access in `static/index.html` (`initSessionId()`) with an in-memory session fallback when third-party storage is blocked in cross-site/Incognito iframes.
@@ -24,6 +30,6 @@
 - **Telemetry Disclosure:**
   - Single counted `channel="linq"` telemetry event (`real_users: 1`, `probe_verify`) is synthetic verification telemetry only and excluded from organic adoption counts.
 
-## Pending Operator & Peer Actions
-- **Operator Actions:** Follow **Operator Activation & Rollback Runbook** in `README.md` for Luxor `#cf-turnstile` + OAuth activation and physical iPhone SMS verification.
-- **Peer Reviews:** *(Pending 2/2/1 peer reviews inside app.merryshipmas.com)*
+## Current Portal & Operator Status
+- **Merry Shipmas Submission:** `SHIPCHECK-C20595-R1` (`Submitted for judging`, `2/2 given` via MondoTool & FitPlan AI, `2/2 received` via `@ifan` & `@guoxinbo`, `1/1 linked version`).
+- **Remaining Optional Step:** Physical iPhone SMS round-trip (`+90•••3640` -> `+12055030508`) per `README.md` (`linq_inbound_verified=false`). Luxor Cloud VM (`luxor_configured=true`, `luxor_live_verified=true`) is verified live.
