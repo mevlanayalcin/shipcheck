@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -167,11 +168,11 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
     )
 
 
-async def send_typing_indicator(settings: Settings, chat_id: str) -> None:
+async def send_typing_indicator(settings: Settings, chat_id: str, *, timeout_sec: float = 1.0) -> None:
     if not settings.linq_api_key or not settings.linq_live_replies_enabled or not chat_id:
         return
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=max(0.3, min(1.5, timeout_sec))) as client:
             await client.post(
                 f"{settings.linq_api_base_url}/chats/{chat_id}/typing",
                 headers={"Authorization": f"Bearer {settings.linq_api_key}"},
@@ -186,29 +187,39 @@ async def send_reply(
     chat_id: str,
     to_handle: str,
     text: str,
+    timeout_sec: float = 3.5,
 ) -> dict[str, Any]:
     """Send reply via Linq Partner API v3 when LINQ_LIVE_REPLIES_ENABLED=true."""
     if not settings.linq_live_replies_enabled:
-        return {"sent": False, "reason": "LINQ_LIVE_REPLIES_ENABLED=false"}
+        return {"sent": False, "transient": False, "reason": "LINQ_LIVE_REPLIES_ENABLED=false"}
     if not settings.linq_api_key:
-        return {"sent": False, "reason": "LINQ_API_KEY not configured"}
+        return {"sent": False, "transient": False, "reason": "LINQ_API_KEY not configured"}
 
     headers = {
         "Authorization": f"Bearer {settings.linq_api_key}",
         "Content-Type": "application/json",
     }
     body = {"message": {"parts": [{"type": "text", "value": text}]}}
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        if chat_id:
-            resp = await client.post(
-                f"{settings.linq_api_base_url}/chats/{chat_id}/messages",
-                headers=headers,
-                json=body,
-            )
-        else:
-            resp = await client.post(
-                f"{settings.linq_api_base_url}/messages",
-                headers=headers,
-                json={"to": [to_handle], **body},
-            )
-    return {"sent": resp.status_code < 400, "status_code": resp.status_code, "body": resp.text[:300]}
+    try:
+        async with httpx.AsyncClient(timeout=max(0.5, timeout_sec)) as client:
+            if chat_id:
+                resp = await client.post(
+                    f"{settings.linq_api_base_url}/chats/{chat_id}/messages",
+                    headers=headers,
+                    json=body,
+                )
+            else:
+                resp = await client.post(
+                    f"{settings.linq_api_base_url}/messages",
+                    headers=headers,
+                    json={"to": [to_handle], **body},
+                )
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        return {"sent": False, "status_code": 0, "transient": True, "error": type(exc).__name__}
+
+    return {
+        "sent": resp.status_code < 400,
+        "status_code": resp.status_code,
+        "transient": resp.status_code == 429 or resp.status_code >= 500,
+        "body": resp.text[:300],
+    }

@@ -42,7 +42,14 @@ def _deterministic_audit_summary(audit: dict[str, Any]) -> str:
     issues = audit.get("issues") or []
     top = "; ".join(i["detail"] for i in issues[:3]) if issues else "No major issues found."
     tls = audit.get("tls") or {}
-    tls_str = f"TLS {tls['days_remaining']}d" if tls.get("days_remaining") is not None else "TLS ok"
+    if not tls.get("enabled"):
+        tls_str = "no HTTPS"
+    elif tls.get("error"):
+        tls_str = f"TLS error ({str(tls['error'])[:40]})"
+    elif tls.get("days_remaining") is not None:
+        tls_str = f"TLS {tls['days_remaining']}d"
+    else:
+        tls_str = "TLS active"
     return (
         f"Score {audit.get('score', 0)}/100 for {audit.get('final_url')} "
         f"(HTTP {audit.get('status_code')}, {audit.get('ttfb_ms')}ms TTFB, {tls_str}).\n"
@@ -66,7 +73,7 @@ def _deterministic_fix_summary(audit: dict[str, Any]) -> str:
                 if not present and k in _SEC_HEADER_SNIPPETS
             ]
             if missing_snippets:
-                lines.append(f"{idx}. Add headers: {', '.join(missing_snippets[:3])}")
+                lines.append(f"{idx}. Add headers: {', '.join(missing_snippets)}")
             else:
                 lines.append(f"{idx}. {issue.get('detail')}")
         elif code == "missing_viewport":
@@ -148,10 +155,12 @@ class ShipCheckBrain:
             timeout_override=max(0.5, remaining - 0.5),
         )
 
-    async def handle_message(self, *, chat_id: str, message: str, channel: str = "web") -> dict[str, Any]:
+    async def handle_message(
+        self, *, chat_id: str, message: str, channel: str = "web", budget_seconds: float = 13.5
+    ) -> dict[str, Any]:
         started = time.perf_counter()
         raw = message.strip()
-        sla_budget = 13.5
+        sla_budget = max(2.0, budget_seconds)
         deadline = time.monotonic() + sla_budget
         try:
             result = await asyncio.wait_for(
@@ -320,9 +329,10 @@ class ShipCheckBrain:
         neb = await self._complete_within_budget(
             deadline=deadline,
             system_prompt=(
-                "You are ShipCheck. Give 2-3 ultra-concrete copy-paste fixes (exact HTTP headers, HTML meta tags, or Nginx/Caddy snippets) "
-                "ONLY for actual missing/broken items (never recommend headers that are false-absent / already true). "
-                "Plain text suitable for iMessage, under 500 chars."
+                "You are ShipCheck. Give ultra-concrete copy-paste fixes (exact HTTP headers, HTML meta tags, or Nginx/Caddy/Vercel snippets) "
+                "covering EVERY header in missing_security_headers using an enforced Content-Security-Policy header "
+                "(do NOT recommend Content-Security-Policy-Report-Only; never recommend headers already true in security_headers). "
+                "Plain text suitable for iMessage, under 650 chars."
             ),
             user_prompt=json.dumps(
                 {
@@ -335,7 +345,7 @@ class ShipCheckBrain:
                 }
             ),
             fallback_text=fallback,
-            max_tokens=400,
+            max_tokens=500,
             temperature=0.2,
         )
         reply = neb["text"]

@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.3"
+    assert r_health.json()["version"] == "1.2.4"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -938,6 +938,223 @@ def test_slow_nebius_respects_sla_budget_and_preserves_audit(tmp_path):
     assert res["nebius"]["fallback"] is True
     saved = app.state.store.get_chat_state("web:sess_sla_budget_1")
     assert saved["last_audit"]["final_url"] == "https://demo.example.com/"
+
+
+def test_linq_outbound_429_and_5xx_return_503_and_retry_idempotently(tmp_path, monkeypatch):
+    import httpx
+
+    statuses = [502, 200, 429]
+    posted = []
+
+    class FakeResp:
+        def __init__(self, code: int):
+            self.status_code = code
+            self.text = json.dumps({"status": code})
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            if "/typing" in url:
+                return FakeResp(200)
+            code = statuses.pop(0)
+            posted.append({"url": url, "code": code, "json": kwargs.get("json")})
+            return FakeResp(code)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    brain_calls = 0
+    orig_handle = app.state.brain.handle_message
+
+    async def tracked_handle(**kw):
+        nonlocal brain_calls
+        brain_calls += 1
+        return await orig_handle(**kw)
+
+    monkeypatch.setattr(app.state.brain, "handle_message", tracked_handle)
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_retry_502",
+        "direction": "inbound",
+        "chat": {"id": "chat_retry_502", "is_group": False},
+        "sender_handle": {"handle": "+14155550166"},
+        "parts": [{"type": "text", "value": "https://demo.example.com"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_502", now, raw)
+
+    # First delivery hits 502 outbound -> 503 so Linq retries, delivery state stored
+    r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r1.status_code == 503
+    assert brain_calls == 1
+    assert app.state.store.get_delivery("wh_retry_502")["status"] == "failed_transient"
+
+    # Retry succeeds with 200 without re-running brain.handle_message
+    r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r2.status_code == 200
+    assert r2.json()["send"]["sent"] is True
+    assert brain_calls == 1
+    assert app.state.store.get_delivery("wh_retry_502")["status"] == "delivered"
+
+    # Subsequent replay is deduplicated cleanly
+    r3 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r3.status_code == 200 and r3.json()["duplicate"] is True
+
+    # Separate webhook hitting 429 also returns 503
+    hdrs_429 = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_429", now, raw)
+    r429 = client.post("/webhooks/linq", content=raw, headers=hdrs_429)
+    assert r429.status_code == 503
+
+
+def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_path, monkeypatch):
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    send_calls = 0
+
+    async def fake_send(*args, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        return {"sent": True, "status_code": 200, "transient": False, "body": "{}"}
+
+    async def cancel_telemetry(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("app.main.send_reply", fake_send)
+    monkeypatch.setattr("app.main.ping_user_telemetry", cancel_telemetry)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_tel_cancel",
+        "direction": "inbound",
+        "chat": {"id": "chat_tel_cancel", "is_group": False},
+        "sender_handle": {"handle": "+14155550177"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_tel_cancel", now, raw)
+
+    import concurrent.futures
+
+    with pytest.raises((asyncio.CancelledError, concurrent.futures.CancelledError)):
+        client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert send_calls == 1
+    assert app.state.store.get_delivery("wh_tel_cancel")["status"] == "delivered"
+
+    # Replay must return duplicate=True and NEVER send a second reply
+    r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r2.status_code == 200 and r2.json()["duplicate"] is True
+    assert send_calls == 1
+
+
+def test_webhook_enforces_end_to_end_15s_budget_across_typing_brain_and_send(tmp_path, monkeypatch):
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    observed = {}
+
+    async def fake_typing(settings, chat_id, *, timeout_sec=1.0):
+        observed["typing_t"] = timeout_sec
+
+    async def fake_handle(*, chat_id, message, channel="web", budget_seconds=13.5):
+        observed["brain_budget"] = budget_seconds
+        return {"reply": "Score 90/100", "intent": "audit", "elapsed_ms": 100}
+
+    async def fake_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        observed["send_t"] = timeout_sec
+        return {"sent": True, "status_code": 200, "transient": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
+    monkeypatch.setattr(app.state.brain, "handle_message", fake_handle)
+    monkeypatch.setattr("app.main.send_reply", fake_send)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_budget_15s",
+        "direction": "inbound",
+        "chat": {"id": "chat_budget_15s", "is_group": False},
+        "sender_handle": {"handle": "+14155550188"},
+        "parts": [{"type": "text", "value": "https://demo.example.com"}],
+    }).encode("utf-8")
+    resp = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_budget_1", now, raw))
+    assert resp.status_code == 200
+    assert observed["typing_t"] <= 1.0
+    assert observed["brain_budget"] <= 10.5
+    assert observed["send_t"] <= 3.5
+    assert (observed["typing_t"] + observed["brain_budget"] + observed["send_t"]) <= 15.0
+
+
+def test_deterministic_fix_summary_lists_all_missing_headers_no_truncation():
+    from app.brain import _deterministic_fix_summary
+
+    audit = {
+        "ok": True,
+        "final_url": "https://merryshipmas.com",
+        "score": 85,
+        "security_headers": {
+            "strict-transport-security": True,
+            "content-security-policy": False,
+            "x-content-type-options": False,
+            "x-frame-options": False,
+            "referrer-policy": False,
+            "permissions-policy": False,
+        },
+        "issues": [
+            {"severity": "med", "code": "missing_security_headers", "detail": "Missing 5/6 security headers"},
+        ],
+    }
+    summary = _deterministic_fix_summary(audit)
+    for expected in [
+        "Content-Security-Policy:",
+        "X-Content-Type-Options:",
+        "X-Frame-Options:",
+        "Referrer-Policy:",
+        "Permissions-Policy:",
+    ]:
+        assert expected in summary
+    assert "Strict-Transport-Security" not in summary
+
+
+def test_deterministic_audit_summary_reports_no_https_and_tls_error_accurately():
+    from app.brain import _deterministic_audit_summary
+
+    no_https = _deterministic_audit_summary({
+        "ok": True,
+        "final_url": "http://plain.example.com/",
+        "status_code": 200,
+        "ttfb_ms": 40,
+        "score": 70,
+        "tls": {"enabled": False, "days_remaining": None, "error": None},
+        "issues": [],
+    })
+    assert "no HTTPS" in no_https
+    assert "TLS ok" not in no_https
+
+    tls_err = _deterministic_audit_summary({
+        "ok": True,
+        "final_url": "https://badcert.example.com/",
+        "status_code": 200,
+        "ttfb_ms": 40,
+        "score": 75,
+        "tls": {"enabled": True, "days_remaining": None, "error": "cert expired"},
+        "issues": [],
+    })
+    assert "TLS error (cert expired)" in tls_err
+    assert "TLS ok" not in tls_err
+
 
 
 

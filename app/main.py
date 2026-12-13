@@ -36,7 +36,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -251,6 +251,7 @@ def create_app(
 
     @app.post("/webhooks/linq")
     async def linq_webhook(request: Request) -> JSONResponse:
+        e2e_deadline = time.monotonic() + 14.5
         raw_body = await request.body()
         headers = {k.lower(): v for k, v in request.headers.items()}
 
@@ -266,56 +267,100 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-        if not store.mark_webhook_once(webhook_id):
+        claimed = store.mark_webhook_once(webhook_id)
+        existing = store.get_delivery(webhook_id)
+        if not claimed or (existing and existing["status"] in {"delivered", "ignored", "opt_out"}):
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
+
+        sender_handle = ""
+        chat_id_raw = ""
+        intent: str | None = None
+        elapsed_ms: int | None = None
+        send_status: dict[str, Any] = {}
 
         try:
             opt_out_chat = extract_opt_out_chat_id(payload)
             if opt_out_chat:
                 store.set_opted_out(f"linq:{opt_out_chat}", True)
+                store.save_delivery(webhook_id, "opt_out")
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
             inbound = parse_inbound_message(payload)
             if not inbound:
+                store.save_delivery(webhook_id, "ignored")
                 return JSONResponse({"ok": True, "ignored": True})
 
+            sender_handle = inbound.sender_handle
+            chat_id_raw = inbound.chat_id
             chat_key = f"linq:{inbound.chat_id}"
             if store.is_opted_out(chat_key):
-                # Non-opt-out inbound message clears opt-out per Linq specification.
                 store.set_opted_out(chat_key, False)
 
-            await send_typing_indicator(cfg, inbound.chat_id)
-            result = await brain.handle_message(
-                chat_id=chat_key,
-                message=inbound.text,
-                channel="linq",
-            )
+            if existing and existing["status"] == "failed_transient" and existing.get("reply_text"):
+                reply_text = existing["reply_text"]
+                intent = existing.get("intent") or "audit"
+                elapsed_ms = 0
+            else:
+                typing_t = max(0.3, min(1.0, (e2e_deadline - time.monotonic()) - 10.0))
+                await send_typing_indicator(cfg, inbound.chat_id, timeout_sec=typing_t)
+                brain_budget = max(2.0, min(10.5, (e2e_deadline - time.monotonic()) - 3.5))
+                result = await brain.handle_message(
+                    chat_id=chat_key,
+                    message=inbound.text,
+                    channel="linq",
+                    budget_seconds=brain_budget,
+                )
+                reply_text = result["reply"]
+                intent = result.get("intent")
+                elapsed_ms = result.get("elapsed_ms")
+                store.save_delivery(webhook_id, "pending_reply", reply_text=reply_text, intent=intent)
+
             if store.is_opted_out(chat_key):
+                store.save_delivery(webhook_id, "opt_out")
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
+
+            send_t = max(0.8, min(3.5, e2e_deadline - time.monotonic()))
             send_status = await send_reply(
                 cfg,
                 chat_id=inbound.chat_id,
                 to_handle=inbound.sender_handle,
-                text=result["reply"],
+                text=reply_text,
+                timeout_sec=send_t,
             )
-            telemetry_status = await ping_user_telemetry(
-                cfg,
-                raw_sender_id=inbound.sender_handle or inbound.chat_id,
-                channel="linq",
-                event="audit" if result.get("intent") == "audit" else "message",
-            )
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "intent": result.get("intent"),
-                    "send": send_status,
-                    "telemetry": telemetry_status,
-                    "elapsed_ms": result.get("elapsed_ms"),
-                }
-            )
+            if send_status.get("transient"):
+                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
+                store.release_webhook(webhook_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Transient Linq outbound failure (status={send_status.get('status_code')})",
+                )
+            store.save_delivery(webhook_id, "delivered", reply_text=reply_text, intent=intent)
+        except HTTPException:
+            raise
         except (asyncio.CancelledError, Exception):
             store.release_webhook(webhook_id)
             raise
+
+        # Post-delivery telemetry is best-effort and intentionally outside webhook rollback.
+        try:
+            telemetry_status = await ping_user_telemetry(
+                cfg,
+                raw_sender_id=sender_handle or chat_id_raw,
+                channel="linq",
+                event="audit" if intent == "audit" else "message",
+            )
+        except Exception:
+            telemetry_status = {"sent": False, "reason": "telemetry_error"}
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "intent": intent,
+                "send": send_status,
+                "telemetry": telemetry_status,
+                "elapsed_ms": elapsed_ms,
+            }
+        )
 
     return app
 

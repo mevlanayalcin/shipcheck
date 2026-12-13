@@ -49,6 +49,13 @@ class Store:
                     webhook_id TEXT PRIMARY KEY,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    webhook_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    reply_text TEXT,
+                    intent TEXT,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             for alter in (
@@ -81,6 +88,51 @@ class Store:
             return
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+
+    def get_delivery(self, webhook_id: str) -> dict[str, Any] | None:
+        if not webhook_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT webhook_id, status, reply_text, intent, updated_at FROM webhook_deliveries WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "webhook_id": row["webhook_id"],
+            "status": row["status"],
+            "reply_text": row["reply_text"],
+            "intent": row["intent"],
+            "updated_at": row["updated_at"],
+        }
+
+    def save_delivery(
+        self,
+        webhook_id: str,
+        status: str,
+        *,
+        reply_text: str | None = None,
+        intent: str | None = None,
+    ) -> None:
+        if not webhook_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(webhook_id) DO UPDATE SET
+                    status = excluded.status,
+                    reply_text = COALESCE(excluded.reply_text, webhook_deliveries.reply_text),
+                    intent = COALESCE(excluded.intent, webhook_deliveries.intent),
+                    updated_at = excluded.updated_at
+                """,
+                (webhook_id, status, reply_text, intent, time.time()),
+            )
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT webhook_id FROM webhook_deliveries ORDER BY updated_at DESC LIMIT -1 OFFSET 2000)"
+            )
 
     def is_opted_out(self, chat_id: str) -> bool:
         with self._lock, self._connect() as conn:
