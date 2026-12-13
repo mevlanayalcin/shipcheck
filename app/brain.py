@@ -177,7 +177,8 @@ class ShipCheckBrain:
             }
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
         result["elapsed_ms"] = elapsed_ms
-        self.store.record_turn(
+        await asyncio.to_thread(
+            self.store.record_turn,
             channel=channel,
             user_msg=raw,
             bot_reply=result["reply"],
@@ -203,14 +204,14 @@ class ShipCheckBrain:
         if upper in {"HELP", "?"}:
             return {"reply": self._help_reply(), "audit": None, "sandbox": None, "nebius": None, "intent": "help"}
 
-        state = self.store.get_chat_state(chat_id)
+        state = await asyncio.to_thread(self.store.get_chat_state, chat_id)
         last_audit = state.get("last_audit")
 
         if upper == "FIX":
             return await self._handle_fix(chat_id=chat_id, raw=raw, last_audit=last_audit, deadline=deadline)
 
         if upper in {"HEADERS", "SSL", "TLS", "LINKS"}:
-            return self._handle_detail(chat_id=chat_id, raw=raw, cmd=upper, last_audit=last_audit)
+            return await self._handle_detail(chat_id=chat_id, raw=raw, cmd=upper, last_audit=last_audit)
 
         if upper.startswith("COMPARE "):
             target = raw[8:].strip()
@@ -272,7 +273,7 @@ class ShipCheckBrain:
         fallback = _deterministic_audit_summary(audit)
 
         if not audit.get("ok"):
-            self.store.save_chat_audit(chat_id, url, audit, raw, fallback)
+            await asyncio.to_thread(self.store.save_chat_audit, chat_id, url, audit, raw, fallback)
             return {
                 "reply": fallback,
                 "audit": audit,
@@ -307,7 +308,7 @@ class ShipCheckBrain:
             temperature=0.2,
         )
         reply = neb["text"]
-        self.store.save_chat_audit(chat_id, audit.get("final_url", url), audit, raw, reply)
+        await asyncio.to_thread(self.store.save_chat_audit, chat_id, audit.get("final_url", url), audit, raw, reply)
         return {
             "reply": reply,
             "audit": audit,
@@ -354,7 +355,7 @@ class ShipCheckBrain:
             temperature=0.2,
         )
         reply = neb["text"]
-        self.store.save_chat_audit(chat_id, None, None, raw, reply)
+        await asyncio.to_thread(self.store.save_chat_audit, chat_id, None, None, raw, reply)
         return {
             "reply": reply,
             "audit": last_audit,
@@ -436,7 +437,7 @@ class ShipCheckBrain:
                 f"Compare failed: {url2} was unreachable ({audit2.get('error', 'site unreachable')}). "
                 f"Keeping your previous audit ({last_audit.get('final_url')})."
             )
-            self.store.save_chat_audit(chat_id, None, None, raw, err_reply)
+            await asyncio.to_thread(self.store.save_chat_audit, chat_id, None, None, raw, err_reply)
             return {
                 "reply": err_reply,
                 "audit": last_audit,
@@ -464,7 +465,7 @@ class ShipCheckBrain:
             temperature=0.2,
         )
         reply = neb["text"]
-        self.store.save_chat_audit(chat_id, audit2.get("final_url", url2), audit2, raw, reply)
+        await asyncio.to_thread(self.store.save_chat_audit, chat_id, audit2.get("final_url", url2), audit2, raw, reply)
         return {
             "reply": reply,
             "audit": audit2,
@@ -473,7 +474,7 @@ class ShipCheckBrain:
             "intent": "compare",
         }
 
-    def _handle_detail(
+    async def _handle_detail(
         self,
         *,
         chat_id: str,
@@ -514,5 +515,5 @@ class ShipCheckBrain:
                 + (f" ({broken[0]['url']} -> {broken[0]['status']})" if broken else ".")
             )
 
-        self.store.save_chat_audit(chat_id, None, None, raw, reply)
+        await asyncio.to_thread(self.store.save_chat_audit, chat_id, None, None, raw, reply)
         return {"reply": reply, "audit": last_audit, "sandbox": None, "nebius": None, "intent": cmd.lower()}

@@ -11,6 +11,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -201,10 +202,11 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
 async def send_typing_indicator(settings: Settings, chat_id: str, *, timeout_sec: float = 1.0) -> None:
     if not settings.linq_api_key or not settings.linq_live_replies_enabled or not chat_id:
         return
+    safe_chat_id = quote(chat_id, safe="")
     try:
         async with httpx.AsyncClient(timeout=max(0.3, min(1.5, timeout_sec))) as client:
             await client.post(
-                f"{settings.linq_api_base_url}/chats/{chat_id}/typing",
+                f"{settings.linq_api_base_url}/chats/{safe_chat_id}/typing",
                 headers={"Authorization": f"Bearer {settings.linq_api_key}"},
             )
     except Exception as exc:
@@ -233,8 +235,9 @@ async def send_reply(
     try:
         async with httpx.AsyncClient(timeout=max(0.2, timeout_sec)) as client:
             if chat_id:
+                safe_chat_id = quote(chat_id, safe="")
                 resp = await client.post(
-                    f"{settings.linq_api_base_url}/chats/{chat_id}/messages",
+                    f"{settings.linq_api_base_url}/chats/{safe_chat_id}/messages",
                     headers=headers,
                     json=body,
                 )
@@ -249,10 +252,34 @@ async def send_reply(
     except (httpx.TimeoutException, asyncio.TimeoutError, httpx.HTTPError) as exc:
         return {"sent": False, "status_code": 0, "transient": False, "ambiguous": True, "error": type(exc).__name__}
 
+    if 200 <= resp.status_code < 300:
+        return {
+            "sent": True,
+            "status_code": resp.status_code,
+            "transient": False,
+            "ambiguous": False,
+            "body": resp.text[:300],
+        }
+    if resp.status_code == 429:
+        return {
+            "sent": False,
+            "status_code": resp.status_code,
+            "transient": True,
+            "ambiguous": False,
+            "body": resp.text[:300],
+        }
+    if resp.status_code >= 500:
+        return {
+            "sent": False,
+            "status_code": resp.status_code,
+            "transient": False,
+            "ambiguous": True,
+            "body": resp.text[:300],
+        }
     return {
-        "sent": 200 <= resp.status_code < 300,
+        "sent": False,
         "status_code": resp.status_code,
-        "transient": resp.status_code == 429 or resp.status_code >= 500,
+        "transient": False,
         "ambiguous": False,
         "body": resp.text[:300],
     }

@@ -81,7 +81,7 @@ _BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.interna
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 _SIXTO4_NET = ipaddress.ip_network("2002::/16")
-_DEFAULT_BLOCKED_IPS = {"188.42.81.232"}
+_DEFAULT_BLOCKED_IPS = {"188.42.81.232", "188.42.81.83"}
 _ALLOWED_PORTS = {80, 443}
 
 

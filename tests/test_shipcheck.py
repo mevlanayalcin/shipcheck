@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.7"
+    assert r_health.json()["version"] == "1.2.8"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -974,7 +974,7 @@ def test_slow_nebius_respects_sla_budget_and_preserves_audit(tmp_path):
 def test_linq_outbound_429_and_5xx_return_503_and_retry_idempotently(tmp_path, monkeypatch):
     import httpx
 
-    statuses = [502, 200, 429]
+    statuses = [429, 200, 502]
     posted = []
 
     class FakeResp:
@@ -1016,35 +1016,43 @@ def test_linq_outbound_429_and_5xx_return_503_and_retry_idempotently(tmp_path, m
     now = int(time.time())
     raw = json.dumps({
         "event_type": "message.received",
-        "id": "msg_retry_502",
+        "id": "msg_retry_429",
         "direction": "inbound",
-        "chat": {"id": "chat_retry_502", "is_group": False},
+        "chat": {"id": "chat_retry_429", "is_group": False},
         "sender_handle": {"handle": "+14155550166"},
         "parts": [{"type": "text", "value": "https://demo.example.com"}],
     }).encode("utf-8")
-    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_502", now, raw)
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_429", now, raw)
 
-    # First delivery hits 502 outbound -> 503 so Linq retries, delivery state stored
+    # 1. Pre-dispatch 429 rate limit -> 503 failed_transient, retry succeeds without re-running brain
     r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
     assert r1.status_code == 503
     assert brain_calls == 1
-    assert app.state.store.get_delivery("wh_retry_502")["status"] == "failed_transient"
+    assert app.state.store.get_delivery("wh_retry_429")["status"] == "failed_transient"
 
-    # Retry succeeds with 200 without re-running brain.handle_message
     r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
     assert r2.status_code == 200
     assert r2.json()["send"]["sent"] is True
     assert brain_calls == 1
-    assert app.state.store.get_delivery("wh_retry_502")["status"] == "delivered"
+    assert app.state.store.get_delivery("wh_retry_429")["status"] == "delivered"
 
     # Subsequent replay is deduplicated cleanly
     r3 = client.post("/webhooks/linq", content=raw, headers=hdrs)
     assert r3.status_code == 200 and r3.json()["duplicate"] is True
 
-    # Separate webhook hitting 429 also returns 503
-    hdrs_429 = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_429", now, raw)
-    r429 = client.post("/webhooks/linq", content=raw, headers=hdrs_429)
-    assert r429.status_code == 503
+    # 2. Gateway 502 without provider idempotency key -> ambiguous_timeout (halting duplicate resend)
+    before_502 = len(posted)
+    hdrs_502 = _sign_webhook(cfg.linq_webhook_secret, "wh_ambig_502", now, raw)
+    r502 = client.post("/webhooks/linq", content=raw, headers=hdrs_502)
+    assert r502.status_code == 200
+    assert r502.json()["ambiguous_send"] is True
+    assert r502.json()["send"]["ambiguous"] is True
+    assert r502.json()["send"]["transient"] is False
+    assert app.state.store.get_delivery("wh_ambig_502")["status"] == "ambiguous_timeout"
+
+    r502_replay = client.post("/webhooks/linq", content=raw, headers=hdrs_502)
+    assert r502_replay.status_code == 200 and r502_replay.json()["duplicate"] is True
+    assert len(posted) - before_502 == 1
 
 
 def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_path, monkeypatch):
@@ -1280,7 +1288,7 @@ def test_webhook_ambiguous_timeout_prevents_duplicate_resend(tmp_path, monkeypat
 def test_cached_retry_preserves_newer_stop_opt_out(tmp_path, monkeypatch):
     import httpx
 
-    codes = [502]
+    codes = [429]
     sent_texts = []
 
     class FakeClient:
@@ -1774,8 +1782,139 @@ def test_db_contention_under_deadline_returns_503_promptly(tmp_path):
             release_lock.set()
             t.join(timeout=2.0)
 
-    assert resp.status_code == 503
-    assert dt < 0.85
+        assert resp.status_code == 503
+        assert dt < 0.85
+        # Cancelled claim_delivery must NOT leave an orphaned in_flight claim once lock releases
+        assert app.state.store.get_delivery("wh_db_lock") is None
+        r_retry = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_retry.status_code == 200
+        assert r_retry.json()["intent"] == "start"
+
+
+def test_shared_line_preserves_allowlist_disclosure_even_when_verified(tmp_path):
+    app_shared = create_app(
+        _make_settings(
+            tmp_path,
+            db_path=str(tmp_path / "shared_ver.db"),
+            linq_inbound_verified=True,
+            linq_line_mode="shared",
+            linq_phone_number="",
+        ),
+        probe_override=_fake_probe,
+    )
+    shared_client = TestClient(app_shared)
+    home_s = shared_client.get("/").text
+    og_s = shared_client.get("/og.svg").text
+    assert "Text any URL" not in home_s
+    assert "Paste any URL." in home_s
+    assert "Allowlist Required" in home_s
+    assert "shared line" in home_s.lower()
+    assert "#web-tester" in home_s
+    assert "sms:+10000000000" not in home_s
+    assert "Text any URL" not in og_s
+    assert "Paste any URL." in og_s
+    assert "Allowlisted SMS" in og_s
+
+    app_ded = create_app(
+        _make_settings(
+            tmp_path,
+            db_path=str(tmp_path / "ded_ver.db"),
+            linq_inbound_verified=True,
+            linq_line_mode="dedicated",
+            linq_phone_number="+14155550100",
+        ),
+        probe_override=_fake_probe,
+    )
+    ded_client = TestClient(app_ded)
+    assert "Text any URL." in ded_client.get("/").text
+    assert "Text START on iMessage" in ded_client.get("/").text
+    assert "Text START on iMessage" in ded_client.get("/og.svg").text
+
+
+def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch):
+    import httpx
+    import sys
+    import types
+    from app.linq import send_reply
+    from app.luxor_runner import LuxorSandboxRunner
+
+    created = []
+    terminated = []
+    create_timeouts = []
+
+    class FakeResult:
+        def __init__(self, ok: bool, exit_code: int, stdout_text: str):
+            self.ok = ok
+            self.exit_code = exit_code
+            self.stdout_text = stdout_text
+
+    class FakeSandbox:
+        def __init__(self, sid: str, fail_first: bool):
+            self.id = sid
+            self._fail_first = fail_first
+
+        def exec(self, *args, **kwargs):
+            if self._fail_first:
+                return FakeResult(False, 1, "")
+            return FakeResult(
+                True,
+                0,
+                json.dumps({"ok": True, "url": "https://example.com", "final_url": "https://example.com/", "score": 92}),
+            )
+
+        def terminate(self):
+            terminated.append(self.id)
+
+    def fake_create(**kwargs):
+        create_timeouts.append(kwargs.get("timeout"))
+        idx = len(created) + 1
+        sb = FakeSandbox(f"sb_mock_{idx}", fail_first=(idx == 1))
+        created.append(sb)
+        return sb
+
+    fake_mod = types.ModuleType("luxor_ai")
+    fake_mod.Sandbox = types.SimpleNamespace(create=fake_create)
+    monkeypatch.setitem(sys.modules, "luxor_ai", fake_mod)
+
+    cfg = _make_settings(tmp_path, luxor_api_key="lx_test_mock_key", luxor_exec_timeout_seconds=8.0)
+    runner = LuxorSandboxRunner(cfg)
+    out = asyncio.run(runner.audit("https://example.com"))
+
+    assert len(created) == 2
+    assert terminated == ["sb_mock_1"]
+    assert all(t is not None and t <= 10.0 for t in create_timeouts)
+    assert out["sandbox"]["provider"] == "luxor_sandbox"
+    assert out["sandbox"]["sandbox_id"] == "sb_mock_2"
+    assert out["sandbox"]["simulated"] is False
+    assert out["sandbox"]["exit_code"] == 0
+    assert out["audit"]["score"] == 92
+
+    # Also verify chat_id URL quoting in app.linq.send_reply
+    seen_urls = []
+
+    class QuoteResp:
+        status_code = 200
+        text = "{}"
+
+    class QuoteClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            seen_urls.append(url)
+            return QuoteResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", QuoteClient)
+    send_cfg = _make_settings(tmp_path, linq_api_key="lq_test", linq_live_replies_enabled=True)
+    res_send = asyncio.run(send_reply(send_cfg, chat_id="chat/with space", to_handle="+14155550100", text="hi"))
+    assert res_send["sent"] is True
+    assert "chat%2Fwith%20space" in seen_urls[0]
 
 
 

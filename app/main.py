@@ -37,7 +37,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -157,18 +157,18 @@ def create_app(
     async def index() -> HTMLResponse:
         html_path = STATIC_DIR / "index.html"
         raw_html = html_path.read_text(encoding="utf-8")
-        phone = cfg.linq_phone_number or "+10000000000"
         phone_display = cfg.linq_phone_number or "Sandbox activating soon — use Web Tester below"
-        sms_href = f"sms:{phone}?&body=START"
+        sms_href = f"sms:{cfg.linq_phone_number}?&body=START" if cfg.linq_phone_number else "#web-tester"
+        public_sms_open = cfg.linq_inbound_verified and cfg.linq_line_mode == "dedicated"
         if luxor.luxor_enabled:
             page_title = "ShipCheck — Instant Luxor Linux Sandbox Audit"
-            hero_lead = "Text any URL to ShipCheck or test live below." if cfg.linq_inbound_verified else "Paste any URL below."
+            hero_lead = "Text any URL to ShipCheck or test live below." if public_sms_open else "Paste any URL below."
             meta_desc = (
                 f"{hero_lead} Runs real HTTP, TLS, security header, "
                 "SEO, and link checks inside a Luxor Linux VM Sandbox, summarized by Nebius open models."
             )
             og_desc = (
-                f"{'Text any URL.' if cfg.linq_inbound_verified else 'Paste any URL.'} "
+                f"{'Text any URL.' if public_sms_open else 'Paste any URL.'} "
                 "Luxor Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall."
             )
             runner_desc = "inside a Luxor Agent Cloud Linux VM sandbox"
@@ -193,14 +193,24 @@ def create_app(
             runner_busy_text = "Executing live URL probe + Nebius synthesis..."
             url_cmd_desc = "Full live URL/TLS/header/SEO probe + score"
 
-        if cfg.linq_inbound_verified:
+        if public_sms_open:
             hero_h1 = "Text any URL. Get a live site audit & exact fixes in ~8s."
             hero_channel_copy = "straight inside iMessage or below with zero login wall."
             og_title = "ShipCheck — iMessage Live Website & App Auditor"
             linq_pill = "Linq iMessage (Live Verified)"
             sms_cta_text = "Text START on iMessage"
-            linq_line_note = "(verified)"
+            linq_line_note = "(dedicated line — live verified)"
             commands_title = "iMessage & Web Commands"
+        elif cfg.linq_inbound_verified:
+            hero_h1 = "Paste any URL. Get a live site audit & exact fixes in ~8s."
+            hero_channel_copy = "right below with zero login wall (shared Linq line verified for allowlisted phones)."
+            og_title = "ShipCheck — Live Website & App Auditor (Web + Allowlisted iMessage)"
+            linq_pill = "Linq iMessage Verified (Shared Line — Allowlist)"
+            sms_cta_text = "Text START on iMessage (Allowlist Required)"
+            linq_line_note = (
+                f"({cfg.linq_line_mode} line — allowlisted operator round-trip verified; other senders require allowlist; use Web Tester below)"
+            )
+            commands_title = "Web & Allowlisted iMessage Commands"
         else:
             hero_h1 = "Paste any URL. Get a live site audit & exact fixes in ~8s."
             hero_channel_copy = "right below with zero login wall (Linq iMessage webhook active — physical SMS pending)."
@@ -246,8 +256,16 @@ def create_app(
     @app.api_route("/og.svg", methods=["GET", "HEAD"])
     async def og_image() -> Response:
         subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live URL Probe + Nebius AI."
-        cta = "Text START on iMessage" if cfg.linq_inbound_verified else "Try Live Web Auditor"
-        headline = "Text any URL." if cfg.linq_inbound_verified else "Paste any URL."
+        public_sms_open = cfg.linq_inbound_verified and cfg.linq_line_mode == "dedicated"
+        if public_sms_open:
+            cta = "Text START on iMessage"
+            headline = "Text any URL."
+        elif cfg.linq_inbound_verified:
+            cta = "Web Auditor (+ Allowlisted SMS)"
+            headline = "Paste any URL."
+        else:
+            cta = "Try Live Web Auditor"
+            headline = "Paste any URL."
         svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#0b0f17"/>
   <rect x="64" y="64" width="1072" height="502" rx="28" fill="#121826" stroke="#24304a" stroke-width="2"/>
@@ -294,7 +312,8 @@ def create_app(
             return JSONResponse({"turns": [], "scoped": True})
         if not re.fullmatch(SESSION_ID_RE, sid):
             raise HTTPException(status_code=422, detail="Invalid session_id format")
-        return JSONResponse({"turns": store.recent_turns(limit=5, chat_id=f"web:{sid}"), "scoped": True})
+        recent = await asyncio.to_thread(store.recent_turns, limit=5, chat_id=f"web:{sid}")
+        return JSONResponse({"turns": recent, "scoped": True})
 
     @app.post("/api/brain")
     async def api_brain(request: Request) -> JSONResponse:
@@ -365,13 +384,22 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
+        claim_cancel = threading.Event()
         try:
             claim_state, prior, lease_token = await _bounded(
-                asyncio.to_thread(store.claim_delivery, webhook_id, lease_sec=30.0)
+                asyncio.to_thread(
+                    store.claim_delivery,
+                    webhook_id,
+                    lease_sec=30.0,
+                    cancel_event=claim_cancel,
+                )
             )
         except asyncio.TimeoutError:
+            claim_cancel.set()
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded claiming delivery")
 
+        if claim_state == "cancelled":
+            raise HTTPException(status_code=503, detail="Webhook delivery claim cancelled")
         if claim_state == "terminal":
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
         if claim_state == "in_flight":

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -26,7 +27,7 @@ user_agent = sys.argv[2] if len(sys.argv) > 2 else "ShipCheck-Probe/1.0"
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _SIXTO4 = ipaddress.ip_network("2002::/16")
-_BLOCKED_PUBLIC_IPS = {"188.42.81.232"}
+_BLOCKED_PUBLIC_IPS = {"188.42.81.232", "188.42.81.83"}
 _ALLOWED_PORTS = {80, 443}
 
 def _is_forbidden_ip_obj(ip):
@@ -414,7 +415,7 @@ class LuxorSandboxRunner:
     ) -> None:
         self.settings = settings
         self._probe_override = probe_override
-        self._lock = asyncio.Lock()
+        self._sync_lock = threading.Lock()
         self._sandbox: Any = None
         self._sandbox_id: str | None = None
 
@@ -445,7 +446,7 @@ class LuxorSandboxRunner:
                 cpu_cores=2,
                 memory_mb=2048,
                 allow_outbound=True,
-                timeout=30.0,
+                timeout=min(10.0, float(self.settings.luxor_exec_timeout_seconds) + 2.0),
             )
             self._sandbox = sb
             sb_id = getattr(sb, "id", None) or getattr(getattr(sb, "info", None), "id", None) or "luxor-active"
@@ -457,36 +458,38 @@ class LuxorSandboxRunner:
         b64_script = base64.b64encode(PROBE_SCRIPT.encode("utf-8")).decode("ascii")
         cmd = f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_script}'))\" {b64_url} ShipCheck-Luxor/1.0"
 
-        for attempt in range(2):
-            sb = self._ensure_luxor_session_sync(force_recreate=(attempt == 1))
-            t0 = time.perf_counter()
-            try:
-                res = sb.exec(
-                    "bash",
-                    "-lc",
-                    cmd,
-                    timeout=int(self.settings.luxor_exec_timeout_seconds) + 2,
-                )
-                dur = max(1, int((time.perf_counter() - t0) * 1000))
-                stdout = getattr(res, "stdout_text", None)
-                if stdout is None:
-                    stdout = getattr(res, "stdout", "")
-                if isinstance(stdout, bytes):
-                    stdout = stdout.decode("utf-8", errors="replace")
-                res_ok = getattr(res, "ok", True)
-                exit_code = 0 if res_ok else int(getattr(res, "errno", 1) or 1)
-                if res_ok and stdout.strip():
-                    data = json.loads(stdout.strip().splitlines()[-1])
-                    return data, dur, exit_code, self._sandbox_id or "luxor-active"
-                if attempt == 0:
-                    continue
-                raise RuntimeError("luxor probe failed")
-            except Exception:
-                if attempt == 0:
-                    continue
-                raise
+        with self._sync_lock:
+            for attempt in range(2):
+                sb = self._ensure_luxor_session_sync(force_recreate=(attempt == 1))
+                t0 = time.perf_counter()
+                try:
+                    res = sb.exec(
+                        "bash",
+                        "-lc",
+                        cmd,
+                        timeout=int(self.settings.luxor_exec_timeout_seconds) + 2,
+                    )
+                    dur = max(1, int((time.perf_counter() - t0) * 1000))
+                    stdout = getattr(res, "stdout_text", None)
+                    if stdout is None:
+                        stdout = getattr(res, "stdout", "")
+                    if isinstance(stdout, bytes):
+                        stdout = stdout.decode("utf-8", errors="replace")
+                    res_ok = getattr(res, "ok", True)
+                    raw_ec = getattr(res, "exit_code", None)
+                    exit_code = int(raw_ec) if raw_ec is not None else (0 if res_ok else int(getattr(res, "errno", 1) or 1))
+                    if res_ok and exit_code == 0 and stdout.strip():
+                        data = json.loads(stdout.strip().splitlines()[-1])
+                        return data, dur, exit_code, self._sandbox_id or "luxor-active"
+                    if attempt == 0:
+                        continue
+                    raise RuntimeError("luxor probe failed")
+                except Exception:
+                    if attempt == 0:
+                        continue
+                    raise
 
-        raise RuntimeError("Luxor sandbox execution exhausted retries.")
+            raise RuntimeError("Luxor sandbox execution exhausted retries.")
 
     async def audit(self, url: str) -> dict[str, Any]:
         """Run audit and return {audit, sandbox} receipt."""
@@ -506,8 +509,7 @@ class LuxorSandboxRunner:
             }
 
         if self.luxor_enabled:
-            async with self._lock:
-                data, dur, exit_code, sb_id = await asyncio.to_thread(self._exec_in_luxor_sync, url)
+            data, dur, exit_code, sb_id = await asyncio.to_thread(self._exec_in_luxor_sync, url)
             return {
                 "audit": data,
                 "sandbox": {
