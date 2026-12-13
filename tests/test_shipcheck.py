@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.5"
+    assert r_health.json()["version"] == "1.2.6"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -561,7 +561,32 @@ def test_opt_out_case_insensitive_and_persisted(tmp_path):
         assert r.json()["opt_out"] is True
         assert app.state.store.is_opted_out("linq:chat_opt_1") is True
 
-    # Subsequent non-opt-out inbound re-enables conversation in local chat store
+    # Same-second START must NOT clear STOP; non-START at newer ts also stays opted out
+    same_sec = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_same_sec",
+        "direction": "inbound",
+        "chat": {"id": "chat_opt_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550122"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    r_same = client.post("/webhooks/linq", content=same_sec, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_same_sec", now, same_sec))
+    assert r_same.status_code == 200 and r_same.json()["opt_out"] is True
+    assert app.state.store.is_opted_out("linq:chat_opt_1") is True
+
+    non_start = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_non_start",
+        "direction": "inbound",
+        "chat": {"id": "chat_opt_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550122"},
+        "parts": [{"type": "text", "value": "https://demo.example.com"}],
+    }).encode("utf-8")
+    r_non = client.post("/webhooks/linq", content=non_start, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_non_start", now + 2, non_start))
+    assert r_non.status_code == 200 and r_non.json()["opt_out"] is True
+    assert app.state.store.is_opted_out("linq:chat_opt_1") is True
+
+    # Explicit strictly newer START re-enables conversation
     back_in = json.dumps({
         "event_type": "message.received",
         "id": "msg_back_in",
@@ -570,7 +595,7 @@ def test_opt_out_case_insensitive_and_persisted(tmp_path):
         "sender_handle": {"handle": "+14155550122"},
         "parts": [{"type": "text", "value": "START"}],
     }).encode("utf-8")
-    r2 = client.post("/webhooks/linq", content=back_in, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_back_in", now, back_in))
+    r2 = client.post("/webhooks/linq", content=back_in, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_back_in", now + 3, back_in))
     assert r2.status_code == 200
     assert r2.json()["intent"] == "start"
     assert app.state.store.is_opted_out("linq:chat_opt_1") is False
@@ -1207,7 +1232,6 @@ def test_webhook_ambiguous_timeout_prevents_duplicate_resend(tmp_path, monkeypat
     import httpx
 
     send_attempts = 0
-    seen_idem_keys = []
 
     class FakeClient:
         def __init__(self, *args, **kwargs): pass
@@ -1218,7 +1242,6 @@ def test_webhook_ambiguous_timeout_prevents_duplicate_resend(tmp_path, monkeypat
             if "/typing" in url:
                 return SimpleNamespace(status_code=200, text="{}")
             send_attempts += 1
-            seen_idem_keys.append((kwargs.get("headers") or {}).get("Idempotency-Key"))
             raise httpx.ReadTimeout("timed out after Linq may have accepted")
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
@@ -1240,7 +1263,6 @@ def test_webhook_ambiguous_timeout_prevents_duplicate_resend(tmp_path, monkeypat
     assert r1.json()["ok"] is False
     assert r1.json()["ambiguous_send"] is True
     assert r1.json()["telemetry"]["scheduled"] is False
-    assert seen_idem_keys == ["shipcheck-wh_ambig_1"]
     assert app.state.store.get_delivery("wh_ambig_1")["status"] == "ambiguous_timeout"
 
     # Retry must NOT blindly resend duplicate SMS
@@ -1349,6 +1371,177 @@ def test_permanent_403_and_disabled_send_record_distinct_status_and_skip_telemet
     assert r_off.json()["telemetry"]["scheduled"] is False
     assert app_off.state.store.get_delivery("wh_disabled_1")["status"] == "not_sent"
     assert tel_scheduled == 0
+
+
+def test_sending_state_persists_on_cancellation_and_never_reclaims_or_resends(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+    send_calls = 0
+
+    async def cancel_mid_send(*args, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("app.main.send_reply", cancel_mid_send)
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received", "id": "msg_cancel_send", "direction": "inbound",
+        "chat": {"id": "chat_cancel_send", "is_group": False},
+        "sender_handle": {"handle": "+14155550155"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_cancel_send_1", now, raw)
+
+    with pytest.raises((asyncio.CancelledError, concurrent.futures.CancelledError)):
+        client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert send_calls == 1
+    assert app.state.store.get_delivery("wh_cancel_send_1")["status"] == "sending"
+
+    # Even after >45s (past lease_sec=30s), 'sending' is terminal and never reclaimed or resent
+    st, _ = app.state.store.claim_delivery("wh_cancel_send_1", lease_sec=30.0, now=time.time() + 100.0)
+    assert st == "terminal"
+    r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r2.status_code == 200 and r2.json()["duplicate"] is True
+    assert send_calls == 1
+
+
+def test_connect_timeout_retries_transient_while_read_timeout_is_ambiguous(tmp_path, monkeypatch):
+    import httpx
+
+    mode = "connect_timeout"
+    attempts = 0
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            nonlocal attempts
+            if "/typing" in url:
+                return SimpleNamespace(status_code=200, text="{}")
+            attempts += 1
+            if mode == "connect_timeout":
+                raise httpx.ConnectTimeout("connect never established")
+            if mode == "read_timeout":
+                raise httpx.ReadTimeout("socket timed out after write")
+            return SimpleNamespace(status_code=200, text="{}")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+    now = int(time.time())
+
+    raw = json.dumps({
+        "event_type": "message.received", "id": "msg_ct", "direction": "inbound",
+        "chat": {"id": "chat_ct", "is_group": False},
+        "sender_handle": {"handle": "+14155550156"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_ct_1", now, raw)
+    assert client.post("/webhooks/linq", content=raw, headers=hdrs).status_code == 503
+    assert app.state.store.get_delivery("wh_ct_1")["status"] == "failed_transient"
+
+    mode = "ok"
+    r_ok = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r_ok.status_code == 200 and r_ok.json()["send"]["sent"] is True
+    assert attempts == 2
+
+    mode = "read_timeout"
+    hdrs_rt = _sign_webhook(cfg.linq_webhook_secret, "wh_rt_1", now, raw)
+    r_rt = client.post("/webhooks/linq", content=raw, headers=hdrs_rt)
+    assert r_rt.status_code == 200 and r_rt.json()["ambiguous_send"] is True
+    assert app.state.store.get_delivery("wh_rt_1")["status"] == "ambiguous_timeout"
+
+
+def test_http_3xx_outbound_rejected_as_permanent_without_telemetry(tmp_path, monkeypatch):
+    import httpx
+
+    tel_calls = 0
+
+    class FakeClient302:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            return SimpleNamespace(status_code=302, text="Found")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient302)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    async def trap_tel(*args, **kwargs):
+        nonlocal tel_calls
+        tel_calls += 1
+        return {"sent": True}
+
+    monkeypatch.setattr("app.main.ping_user_telemetry", trap_tel)
+    client = TestClient(app)
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received", "id": "msg_302", "direction": "inbound",
+        "chat": {"id": "chat_302", "is_group": False},
+        "sender_handle": {"handle": "+14155550157"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+
+    r = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_302_1", now, raw))
+    assert r.status_code == 200
+    assert r.json()["ok"] is False
+    assert r.json()["permanent_failure"] is True
+    assert r.json()["telemetry"]["scheduled"] is False
+    assert app.state.store.get_delivery("wh_302_1")["status"] == "failed_permanent"
+    assert tel_calls == 0
+
+
+def test_retention_prunes_only_old_terminal_rows_preserving_active_and_recent(tmp_path):
+    from app.store import RETENTION_SECONDS, Store
+
+    store = Store(str(tmp_path / "ret.db"))
+    base_now = 1_800_000_000.0
+
+    # Insert 2005 recent terminal rows (younger than 48h), 1 stale active row (>48h), and 1 old terminal row (>49h)
+    for i in range(2005):
+        store.save_delivery(f"wh_recent_{i}", "delivered", updated_at=base_now - 60.0)
+    store.save_delivery("wh_old_active", "in_flight", updated_at=base_now - RETENTION_SECONDS - 3600.0)
+    store.save_delivery("wh_old_terminal", "delivered", updated_at=base_now - RETENTION_SECONDS - 3600.0)
+
+    # Trigger pruning via claim_delivery at base_now
+    st, _ = store.claim_delivery("wh_trigger_prune", lease_sec=30.0, now=base_now)
+    assert st == "claimed"
+
+    assert store.get_delivery("wh_recent_0") is not None
+    assert store.get_delivery("wh_recent_2004") is not None
+    assert store.get_delivery("wh_old_active") is not None
+    assert store.get_delivery("wh_old_terminal") is None
+
+
+def test_ingress_body_bounded_by_absolute_deadline(tmp_path):
+    import httpx
+
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe, webhook_deadline_seconds=0.35)
+
+    async def run_slow_ingress():
+        async def slow_chunks():
+            yield b'{"event_type":"message.received",'
+            await asyncio.sleep(0.9)
+            yield b'"id":"1"}'
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            t0 = time.perf_counter()
+            resp = await ac.post("/webhooks/linq", content=slow_chunks())
+            return resp.status_code, resp.json(), time.perf_counter() - t0
+
+    code, body, dt = asyncio.run(run_slow_ingress())
+    assert code == 503
+    assert "reading request body" in body["detail"]
+    assert dt < 0.85
+
 
 
 

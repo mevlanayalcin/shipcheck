@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from .brain import ShipCheckBrain
 from .config import Settings
 from .linq import (
+    extract_event_timestamp,
     extract_opt_out_chat_id,
     parse_inbound_message,
     send_reply,
@@ -36,7 +37,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -152,14 +153,14 @@ def create_app(
             og_title = "ShipCheck — iMessage Live Website & App Auditor"
             linq_pill = "Linq iMessage (Live Verified)"
             sms_cta_text = "Text START on iMessage"
-            linq_line_note = f"Line: {phone_display} (verified)"
+            linq_line_note = "(verified)"
             commands_title = "iMessage & Web Commands"
         else:
             og_title = "ShipCheck — Live Website & App Auditor (Web + Pending iMessage)"
             linq_pill = f"Linq Webhook Ready ({cfg.linq_line_mode.capitalize()} Line)"
             sms_cta_text = "Preview iMessage SMS Draft (Allowlist Required)"
             linq_line_note = (
-                f"Line: {phone_display} ({cfg.linq_line_mode} line — operator phone allowlisted; physical iPhone SMS round-trip pending; use Web Tester below)"
+                f"({cfg.linq_line_mode} line — operator phone allowlisted; physical iPhone SMS round-trip pending; use Web Tester below)"
             )
             commands_title = "Audit Commands (Web Tester & Pending iMessage)"
 
@@ -274,7 +275,21 @@ def create_app(
     @app.post("/webhooks/linq")
     async def linq_webhook(request: Request) -> JSONResponse:
         e2e_deadline = time.monotonic() + webhook_deadline_seconds
-        raw_body = await request.body()
+
+        async def _bounded(coro: Any, cap: float | None = None) -> Any:
+            rem = e2e_deadline - time.monotonic()
+            if rem <= 0.05:
+                if hasattr(coro, "close"):
+                    coro.close()
+                raise asyncio.TimeoutError()
+            limit = min(rem, cap) if cap is not None else rem
+            return await asyncio.wait_for(coro, timeout=limit)
+
+        try:
+            raw_body = await _bounded(request.body())
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="Webhook deadline exceeded reading request body")
+
         headers = {k.lower(): v for k, v in request.headers.items()}
 
         if not verify_standard_webhook(headers, raw_body, cfg.linq_webhook_secret):
@@ -290,7 +305,11 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-        claim_state, prior = store.claim_delivery(webhook_id, lease_sec=30.0)
+        try:
+            claim_state, prior = await _bounded(asyncio.to_thread(store.claim_delivery, webhook_id, lease_sec=30.0))
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="Webhook deadline exceeded claiming delivery")
+
         if claim_state == "terminal":
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
         if claim_state == "in_flight":
@@ -302,29 +321,38 @@ def create_app(
         elapsed_ms: int | None = None
         reply_text = ""
         reply_saved = False
+        send_started = False
 
         try:
             opt_out_chat = extract_opt_out_chat_id(payload)
             if opt_out_chat:
-                store.set_opted_out(f"linq:{opt_out_chat}", True, event_ts=float(wh_ts_int))
-                store.save_delivery(webhook_id, "opt_out")
+                opt_ts = extract_event_timestamp(payload) or float(wh_ts_int)
+                await _bounded(
+                    asyncio.to_thread(store.set_opted_out, f"linq:{opt_out_chat}", True, event_ts=opt_ts)
+                )
+                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
             inbound = parse_inbound_message(payload)
             if not inbound:
-                store.save_delivery(webhook_id, "ignored")
+                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "ignored"))
                 return JSONResponse({"ok": True, "ignored": True})
 
             sender_handle = inbound.sender_handle
             chat_id_raw = inbound.chat_id
             chat_key = f"linq:{inbound.chat_id}"
             is_cached_retry = bool(prior and prior.get("reply_text"))
+            msg_ts = inbound.created_at_ts if inbound.created_at_ts is not None else float(wh_ts_int)
 
             if store.is_opted_out(chat_key):
-                if is_cached_retry or float(wh_ts_int) < store.get_opted_out_at(chat_key):
-                    store.save_delivery(webhook_id, "opt_out")
+                opted_at = store.get_opted_out_at(chat_key)
+                if (not is_cached_retry) and inbound.text.strip().upper() == "START" and msg_ts > opted_at:
+                    await _bounded(
+                        asyncio.to_thread(store.set_opted_out, chat_key, False, event_ts=msg_ts)
+                    )
+                else:
+                    await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
                     return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
-                store.set_opted_out(chat_key, False, event_ts=float(wh_ts_int))
 
             if is_cached_retry:
                 reply_text = str(prior["reply_text"])
@@ -336,9 +364,9 @@ def create_app(
                 typing_t = min(1.0, (e2e_deadline - time.monotonic()) - send_reserve - 0.5)
                 if typing_t >= 0.15:
                     try:
-                        await asyncio.wait_for(
+                        await _bounded(
                             send_typing_indicator(cfg, inbound.chat_id, timeout_sec=typing_t),
-                            timeout=typing_t,
+                            cap=typing_t,
                         )
                     except (asyncio.TimeoutError, Exception):
                         pass
@@ -350,14 +378,14 @@ def create_app(
                     elapsed_ms = 0
                 else:
                     try:
-                        result = await asyncio.wait_for(
+                        result = await _bounded(
                             brain.handle_message(
                                 chat_id=chat_key,
                                 message=inbound.text,
                                 channel="linq",
                                 budget_seconds=brain_rem,
                             ),
-                            timeout=max(0.25, brain_rem + 0.1),
+                            cap=max(0.25, brain_rem + 0.1),
                         )
                         reply_text = result["reply"]
                         intent = result.get("intent")
@@ -366,11 +394,15 @@ def create_app(
                         reply_text = "Audit timed out under the 15s SLA. Try a lighter URL or retry in a moment."
                         intent = "timeout"
                         elapsed_ms = None
-                store.save_delivery(webhook_id, "pending_reply", reply_text=reply_text, intent=intent)
+                await _bounded(
+                    asyncio.to_thread(
+                        store.save_delivery, webhook_id, "pending_reply", reply_text=reply_text, intent=intent
+                    )
+                )
                 reply_saved = True
 
             if store.is_opted_out(chat_key):
-                store.save_delivery(webhook_id, "opt_out")
+                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
             if not cfg.linq_live_replies_enabled or not cfg.linq_api_key:
@@ -380,9 +412,12 @@ def create_app(
                     to_handle=inbound.sender_handle,
                     text=reply_text,
                     timeout_sec=0.5,
-                    idempotency_key=f"shipcheck-{webhook_id}",
                 )
-                store.save_delivery(webhook_id, "not_sent", reply_text=reply_text, intent=intent)
+                await _bounded(
+                    asyncio.to_thread(
+                        store.save_delivery, webhook_id, "not_sent", reply_text=reply_text, intent=intent
+                    )
+                )
                 return JSONResponse(
                     {
                         "ok": True,
@@ -395,22 +430,29 @@ def create_app(
 
             send_rem = e2e_deadline - time.monotonic()
             if send_rem < 0.15:
-                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
-                store.release_webhook(webhook_id)
+                await asyncio.to_thread(
+                    store.save_delivery, webhook_id, "failed_transient", reply_text=reply_text, intent=intent
+                )
+                await asyncio.to_thread(store.release_webhook, webhook_id)
                 raise HTTPException(status_code=503, detail="Webhook deadline exhausted before outbound send")
 
-            send_t = min(3.5, send_rem)
+            await _bounded(
+                asyncio.to_thread(
+                    store.save_delivery, webhook_id, "sending", reply_text=reply_text, intent=intent
+                )
+            )
+            send_started = True
+            send_t = min(3.5, max(0.15, e2e_deadline - time.monotonic()))
             try:
-                send_status = await asyncio.wait_for(
+                send_status = await _bounded(
                     send_reply(
                         cfg,
                         chat_id=inbound.chat_id,
                         to_handle=inbound.sender_handle,
                         text=reply_text,
                         timeout_sec=send_t,
-                        idempotency_key=f"shipcheck-{webhook_id}",
                     ),
-                    timeout=send_t,
+                    cap=send_t,
                 )
             except asyncio.TimeoutError:
                 send_status = {
@@ -422,14 +464,18 @@ def create_app(
                 }
 
             if send_status.get("transient"):
-                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
-                store.release_webhook(webhook_id)
+                await asyncio.to_thread(
+                    store.save_delivery, webhook_id, "failed_transient", reply_text=reply_text, intent=intent
+                )
+                await asyncio.to_thread(store.release_webhook, webhook_id)
                 raise HTTPException(
                     status_code=503,
                     detail=f"Transient Linq outbound failure (status={send_status.get('status_code')})",
                 )
             if send_status.get("ambiguous"):
-                store.save_delivery(webhook_id, "ambiguous_timeout", reply_text=reply_text, intent=intent)
+                await asyncio.to_thread(
+                    store.save_delivery, webhook_id, "ambiguous_timeout", reply_text=reply_text, intent=intent
+                )
                 return JSONResponse(
                     {
                         "ok": False,
@@ -441,7 +487,9 @@ def create_app(
                     }
                 )
             if not send_status.get("sent"):
-                store.save_delivery(webhook_id, "failed_permanent", reply_text=reply_text, intent=intent)
+                await asyncio.to_thread(
+                    store.save_delivery, webhook_id, "failed_permanent", reply_text=reply_text, intent=intent
+                )
                 return JSONResponse(
                     {
                         "ok": False,
@@ -453,10 +501,15 @@ def create_app(
                     }
                 )
 
-            store.save_delivery(webhook_id, "delivered", reply_text=reply_text, intent=intent)
+            await asyncio.to_thread(
+                store.save_delivery, webhook_id, "delivered", reply_text=reply_text, intent=intent
+            )
         except HTTPException:
             raise
         except (asyncio.CancelledError, Exception):
+            if send_started:
+                # Outbound send may already have been accepted; keep terminal 'sending' state to avoid duplicate resend.
+                raise
             if reply_saved:
                 store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
                 store.release_webhook(webhook_id)

@@ -3,13 +3,13 @@
 **Test any URL live on the web now (iMessage via Linq & Luxor Cloud VM pending operator activation) for real HTTP/TLS/header/SEO audits & copy-paste fixes in ~8 seconds.**
 
 Built for **Merry Shipmas 2026**:
-- **Main Challenge:** Linq — One Text Away (Standard Webhooks active; live physical iPhone SMS pending operator allowlist / line upgrade)
+- **Main Challenge:** Linq — One Text Away (Standard Webhooks active; operator phone allowlisted as `+90•••3640`, physical iPhone SMS round-trip & Dedicated line upgrade pending)
 - **Power-Up 1:** Luxor Agent Cloud (`Sandbox` Linux VM execution when `LUXOR_API_KEY` is active; sanitized local subprocess probe fallback otherwise)
 - **Power-Up 2:** Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017` live + runtime badge)
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.5`), `POST /api/brain` powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.6`), `POST /api/brain` powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), not a real inbound iMessage user.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly in the meantime).
@@ -19,7 +19,7 @@ Built for **Merry Shipmas 2026**:
 
 1. **Inbound (`POST /webhooks/linq` or `POST /api/brain`):**
    - Verifies Standard Webhooks (`whsec_`, `webhook-id`, `webhook-timestamp`, `webhook-signature` with 300s replay guard).
-   - Uses lease-based SQLite delivery claims (`webhook_deliveries`: `in_flight`, `pending_reply`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`) with `Idempotency-Key` on outbound Linq sends, timestamp-guarded opt-out preservation (`STOP`, `UNSUBSCRIBE`, etc.), an enforced 14.5s end-to-end webhook deadline, and decoupled background telemetry fired only on confirmed sends.
+   - Uses lease-based SQLite delivery claims (`webhook_deliveries`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`) with 48h terminal-only retention, `2xx`-only delivery confirmation, explicit strictly newer `START` opt-in after `STOP`/`UNSUBSCRIBE`, a single 14.5s end-to-end webhook deadline, and decoupled background telemetry fired only on confirmed `2xx` sends.
 2. **Sandboxed Probe (`app/luxor_runner.py`):**
    - Validates public URLs and blocks SSRF/private/metadata/non-web-port ranges with IP pinning on redirects.
    - Executes a self-contained probe inside a **Luxor Agent Cloud Sandbox** Linux VM when `LUXOR_API_KEY` (`lx_`/`tk_`) is configured (`luxor_configured=true`), or falls back to a local Python subprocess with minimal sanitized environment (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`), measuring HTTP status, redirect chain, TTFB, TLS certificate expiry, 6 security headers, mobile/OG meta, login-wall heuristics, and broken links.
@@ -53,10 +53,9 @@ pytest -v
 4. Click **FIX** or **COMPARE**, and inspect the PII-redacted 5-turn mirror at `GET /api/turns` (`20–30s`).
    - *Pending Operator Activation:* Physical iMessage SMS round-trip to `+12055030508` (operator phone allowlisted on shared line; public senders require Dedicated upgrade; `linq_inbound_verified=false`) and Luxor Cloud VM (`luxor_configured=false` while Cloudflare Turnstile `#cf-turnstile` + OAuth completion is pending).
 
-## 60-Second Real iPhone Demo Plan (Pending Operator Activation: physical SMS test + Luxor Turnstile/OAuth)
+## 60-Second Real iPhone Demo Plan (Pending Operator Physical SMS Send)
 
-1. Once Luxor Cloudflare Turnstile/OAuth is completed, text `START` from the allowlisted iPhone (`+90•••3640`) to `+12055030508` in Messages (or tap the SMS link on iPhone Safari) → receive crisp welcome reply (`~1s`).
-2. Send `START` in Messages → receive crisp welcome reply (`~1s`).
-3. Send `https://merryshipmas.com` → typing indicator appears, probe/Luxor + Nebius audit returns in `<10s` with score and top 3 issues.
-4. Reply `FIX` → receives exact copy-paste headers/meta patches for that site in `<6s`.
-5. Reply `COMPARE https://stripe.com` → receives head-to-head comparison and score delta.
+1. Text `START` directly from the allowlisted iPhone (`+90•••3640`) to `+12055030508` in Messages (or tap the SMS link on iPhone Safari) → receive crisp welcome reply (`~1s`).
+2. Send `https://merryshipmas.com` → typing indicator appears, probe/Luxor + Nebius audit returns in `<10s` with score and top 3 issues.
+3. Reply `FIX` → receives exact copy-paste headers/meta patches for that site in `<6s`.
+4. Reply `COMPARE https://stripe.com` → receives head-to-head comparison and score delta.

@@ -11,6 +11,8 @@ from typing import Any
 from .redact import redact_pii
 
 
+RETENTION_SECONDS = 48 * 3600.0
+
 TERMINAL_DELIVERY_STATUSES = {
     "delivered",
     "ignored",
@@ -18,6 +20,7 @@ TERMINAL_DELIVERY_STATUSES = {
     "failed_permanent",
     "not_sent",
     "ambiguous_timeout",
+    "sending",
 }
 
 
@@ -30,7 +33,7 @@ class Store:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=2.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -82,14 +85,16 @@ class Store:
         """Atomically claim webhook_id; return True if new, False if duplicate."""
         if not webhook_id:
             return False
+        now_ts = time.time()
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
-                (webhook_id, time.time()),
+                (webhook_id, now_ts),
             )
             if cur.rowcount == 1:
                 conn.execute(
-                    "DELETE FROM processed_webhooks WHERE webhook_id IN (SELECT webhook_id FROM processed_webhooks ORDER BY created_at DESC LIMIT -1 OFFSET 2000)"
+                    "DELETE FROM processed_webhooks WHERE created_at < ?",
+                    (now_ts - RETENTION_SECONDS,),
                 )
             return cur.rowcount == 1
 
@@ -125,9 +130,12 @@ class Store:
         *,
         reply_text: str | None = None,
         intent: str | None = None,
+        updated_at: float | None = None,
     ) -> None:
         if not webhook_id:
             return
+        now_ts = time.time() if updated_at is None else float(updated_at)
+        cutoff = now_ts - RETENTION_SECONDS
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -139,10 +147,15 @@ class Store:
                     intent = COALESCE(excluded.intent, webhook_deliveries.intent),
                     updated_at = excluded.updated_at
                 """,
-                (webhook_id, status, reply_text, intent, time.time()),
+                (webhook_id, status, reply_text, intent, now_ts),
             )
             conn.execute(
-                "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT webhook_id FROM webhook_deliveries ORDER BY updated_at DESC LIMIT -1 OFFSET 2000)"
+                """
+                DELETE FROM webhook_deliveries
+                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending')
+                  AND updated_at < ?
+                """,
+                (cutoff,),
             )
 
     def claim_delivery(
@@ -192,7 +205,16 @@ class Store:
                 (webhook_id, now_ts),
             )
             conn.execute(
-                "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT webhook_id FROM webhook_deliveries ORDER BY updated_at DESC LIMIT -1 OFFSET 2000)"
+                "DELETE FROM processed_webhooks WHERE created_at < ?",
+                (now_ts - RETENTION_SECONDS,),
+            )
+            conn.execute(
+                """
+                DELETE FROM webhook_deliveries
+                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending')
+                  AND updated_at < ?
+                """,
+                (now_ts - RETENTION_SECONDS,),
             )
             return "claimed", prior
 
@@ -232,7 +254,7 @@ class Store:
             else:
                 row = conn.execute("SELECT opted_out_at FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
                 prev_ts = float(row["opted_out_at"]) if row and row["opted_out_at"] is not None else 0.0
-                if event_ts is not None and event_ts < prev_ts:
+                if event_ts is not None and event_ts <= prev_ts:
                     return
                 conn.execute(
                     """

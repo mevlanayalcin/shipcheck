@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime
 import hashlib
 import hmac
 import logging
@@ -26,6 +27,32 @@ class InboundMessage:
     sender_handle: str
     text: str
     message_id: str
+    created_at_ts: float | None = None
+
+
+def _parse_iso_ts(val: Any) -> float | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        return datetime.fromisoformat(val.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def extract_event_timestamp(payload: dict[str, Any]) -> float | None:
+    if not isinstance(payload, dict):
+        return None
+    for candidate in (
+        payload.get("created_at"),
+        (payload.get("data") or {}).get("created_at") if isinstance(payload.get("data"), dict) else None,
+        ((payload.get("data") or {}).get("message") or {}).get("created_at")
+        if isinstance(payload.get("data"), dict) and isinstance((payload.get("data") or {}).get("message"), dict)
+        else None,
+    ):
+        ts = _parse_iso_ts(candidate)
+        if ts is not None:
+            return ts
+    return None
 
 
 def verify_standard_webhook(
@@ -141,6 +168,7 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
             sender_handle = str(sender or "")
         text = _extract_parts_text(payload.get("parts")) or str(payload.get("text") or "")
         msg_id = str(payload.get("id") or "")
+        created_ts = _parse_iso_ts(payload.get("created_at"))
     else:
         # V1 / nested data fallback
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
@@ -155,6 +183,7 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
             sender_handle = str(sender_obj)
         text = _extract_parts_text(msg.get("parts")) or str(msg.get("text") or "")
         msg_id = str(msg.get("id") or data.get("id") or "")
+        created_ts = _parse_iso_ts(msg.get("created_at") or data.get("created_at"))
 
     text = text.strip()
     if not chat_id or not text or _is_opt_out(text):
@@ -165,6 +194,7 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
         sender_handle=sender_handle,
         text=text,
         message_id=msg_id,
+        created_at_ts=created_ts,
     )
 
 
@@ -188,7 +218,6 @@ async def send_reply(
     to_handle: str,
     text: str,
     timeout_sec: float = 3.5,
-    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Send reply via Linq Partner API v3 when LINQ_LIVE_REPLIES_ENABLED=true."""
     if not settings.linq_live_replies_enabled:
@@ -200,8 +229,6 @@ async def send_reply(
         "Authorization": f"Bearer {settings.linq_api_key}",
         "Content-Type": "application/json",
     }
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
     body = {"message": {"parts": [{"type": "text", "value": text}]}}
     try:
         async with httpx.AsyncClient(timeout=max(0.2, timeout_sec)) as client:
@@ -217,13 +244,13 @@ async def send_reply(
                     headers=headers,
                     json={"to": [to_handle], **body},
                 )
-    except httpx.ConnectError as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         return {"sent": False, "status_code": 0, "transient": True, "ambiguous": False, "error": type(exc).__name__}
     except (httpx.TimeoutException, asyncio.TimeoutError, httpx.HTTPError) as exc:
         return {"sent": False, "status_code": 0, "transient": False, "ambiguous": True, "error": type(exc).__name__}
 
     return {
-        "sent": resp.status_code < 400,
+        "sent": 200 <= resp.status_code < 300,
         "status_code": resp.status_code,
         "transient": resp.status_code == 429 or resp.status_code >= 500,
         "ambiguous": False,
