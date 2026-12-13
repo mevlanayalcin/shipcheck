@@ -206,14 +206,36 @@
   </div>
 
   <script>
-    const sessionId = "web_" + (localStorage.getItem("shipcheck_sid_v2") || (() => {
+    function initSessionId() {
+      let existing = "";
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          existing = localStorage.getItem("shipcheck_sid_v2") || "";
+        }
+      } catch (_) {
+        existing = "";
+      }
+      if (existing && /^[A-Za-z0-9_-]{12,116}$/.test(existing)) {
+        return "web_" + existing;
+      }
       const bytes = new Uint8Array(8);
-      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
-      else for (let i = 0; i < 8; i++) bytes[i] = Math.floor(Math.random() * 256);
+      if (typeof window !== "undefined" && window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+      } else if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+        crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < 8; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
       const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-      localStorage.setItem("shipcheck_sid_v2", id);
-      return id;
-    })());
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          localStorage.setItem("shipcheck_sid_v2", id);
+        }
+      } catch (_) {}
+      return "web_" + id;
+    }
+
+    const sessionId = initSessionId();
 
     function runSample(text) {
       document.getElementById("msg-input").value = text;
@@ -392,18 +414,18 @@
         `HTTP ${audit.status_code} · TTFB ${audit.ttfb_ms}ms · TLS ${tlsDays} · Security Headers ${secCount}/6 · Broken Links ${(audit.broken_links || []).length}`;
       const trustEl = document.getElementById("audit-trust");
       if (trustEl) {
-        if (sandbox) {
-          const isLiveLuxor = sandbox.provider === "luxor_sandbox" && sandbox.simulated === false && sandbox.probe_ok === true;
+        if (sandbox && sandbox.probe_ok === true) {
+          const isLiveLuxor = sandbox.provider === "luxor_sandbox" && sandbox.simulated === false;
           lastProbeTrustNote = isLiveLuxor
             ? "Verified in live Luxor Linux VM (real HTTP/TLS/header data)"
-            : "Measured via isolated local probe (real live HTTP/TLS/header data; Luxor Cloud VM pending activation)";
+            : "Measured via local subprocess probe (real live HTTP/TLS/header data; not a Luxor Cloud VM)";
         } else if (!lastProbeTrustNote) {
-          lastProbeTrustNote = "Measured via isolated local probe (real live HTTP/TLS/header data; Luxor Cloud VM pending activation)";
+          lastProbeTrustNote = "Measured via local subprocess probe (real live HTTP/TLS/header data; not a Luxor Cloud VM)";
         }
         let aiNote = "";
         if (nebius) {
-          if (nebius.fallback) aiNote = " · Deterministic summary (AI fallback)";
-          else if (nebius.simulated) aiNote = " · Deterministic summary (AI key unset)";
+          if (nebius.simulated) aiNote = " · Deterministic summary (AI key unset)";
+          else if (nebius.fallback) aiNote = " · Deterministic summary (AI fallback)";
           else aiNote = " · Live Nebius AI summary";
         }
         trustEl.textContent = lastProbeTrustNote + aiNote;

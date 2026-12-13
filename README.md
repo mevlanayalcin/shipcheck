@@ -1,15 +1,15 @@
-# ShipCheck (v1.2.20 — Operator-Handoff Release)
+# ShipCheck (v1.2.21 — Peer-Feedback Hardened Release)
 
 **Test any URL live on the web now for real HTTP/TLS/header/SEO audits & copy-paste fixes in ~8 seconds (physical iPhone iMessage round-trip & Luxor Cloud VM onboarding pending operator completion).**
 
-Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain Auditor, Nebius Token Factory, and Linq Standard Webhooks/allowlist are verified live; physical iPhone SMS delivery and Luxor Cloud VM activation remain pending operator actions):
+Built for **Merry Shipmas 2026** (**Peer-Feedback Hardened Release Scope:** Web Brain Auditor, Nebius Token Factory, and Linq Standard Webhooks/allowlist are verified live; physical iPhone SMS delivery and Luxor Cloud VM activation remain pending operator actions):
 - **Main Challenge:** Linq — One Text Away (Standard Webhooks & shared-line allowlist `+90•••3640` active; physical iPhone SMS round-trip & Dedicated line upgrade pending operator send)
 - **Power-Up 1:** Luxor Agent Cloud (`luxor-ai 1.12.0` installed and covered by mocked-SDK tests; live Luxor Cloud VM execution is unverified until operator completes Cloudflare Turnstile & OAuth onboarding; sanitized local subprocess probe runs in the meantime)
 - **Power-Up 2:** Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017` live + runtime badge)
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers including `frame-ancestors 'self' https://app.merryshipmas.com` for embedded testing, zero login wall), `GET /api/health` (`v1.2.20`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) with client single-retry + friendly Retry button on transient gateway errors and plain-English `#audit-trust` provenance badge beside the score, Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 5 security headers including `Content-Security-Policy` with `frame-ancestors 'self' https://app.merryshipmas.com` — omitting legacy `X-Frame-Options: DENY` so Merry Shipmas's embedded test frame renders cleanly across all browsers — zero login wall), `GET /api/health` (`v1.2.21`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) with client single-retry + friendly Retry button on transient gateway errors, storage-safe in-memory `sessionId` fallback for blocked third-party iframe `localStorage`, and plain-English `#audit-trust` provenance badge beside the score, Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption claims.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly; live Luxor VM path is untested until activated).
@@ -58,14 +58,14 @@ cp .env.example .env
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8090 --workers 1
+uvicorn app.main:app --host 127.0.0.1 --port 8090 --workers 1 --timeout-keep-alive 75
 ```
 
-*(Run single-worker `--workers 1` for SQLite single-writer consistency alongside shared DB `active_until` send ownership.)*
+*(Run single-worker `--workers 1` for SQLite single-writer consistency alongside shared DB `active_until` send ownership, and `--timeout-keep-alive 75` so reverse-proxy upstream connection pools with `keepalive 30s` never hit uvicorn's 5s default keep-alive close race. Production topology: `ela-caddy` (`keepalive 30s`) → `shipcheck-tunnel.service` (`ssh -N -L 172.18.0.1:18090:127.0.0.1:8090`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, no per-request HTTP idle timeout) → `uvicorn` (`--workers 1 --timeout-keep-alive 75`).)*
 
 Run tests:
 
-**Test prerequisites:** Linux (`x86_64` or `aarch64`) with kernel `seccomp-bpf` (`SECCOMP_FILTER_FLAG_TSYNC`) enabled, `node` (Node.js), and `curl` on `PATH`. The 70-test offline suite fails closed on non-Linux hosts or if thread-wide kernel `seccomp-bpf` filtering (`AF_INET`/`AF_INET6`, non-native arch, `x32`-ABI syscalls) cannot be installed, and runs a Node.js DOM regression harness against `static/index.html`.
+**Test prerequisites:** Linux (`x86_64` or `aarch64`) with kernel `seccomp-bpf` (`SECCOMP_FILTER_FLAG_TSYNC`) enabled, `node` (Node.js), and `curl` on `PATH`. The 71-test offline suite fails closed on non-Linux hosts or if thread-wide kernel `seccomp-bpf` filtering (`AF_INET`/`AF_INET6`, non-native arch, `x32`-ABI syscalls) cannot be installed, and runs a Node.js DOM regression harness against `static/index.html`.
 
 ```bash
 pytest -v

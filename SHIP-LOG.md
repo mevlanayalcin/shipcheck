@@ -1,5 +1,11 @@
 # ShipCheck — Ship Log
 
+## v1.2.21 (2026-12-13 — Peer-Feedback Hardened Release)
+- **Completed Peer-Feedback & Iframe Compatibility Fixes (`@ifan` & `@guoxinbo`):**
+  - Removed conflicting `X-Frame-Options: DENY` on `ela-caddy` so `Content-Security-Policy: frame-ancestors 'self' https://app.merryshipmas.com` works across all browsers; guarded `localStorage` access in `static/index.html` (`initSessionId()`) with an in-memory session fallback when third-party storage is blocked in cross-site/Incognito iframes.
+  - Eliminated upstream 5s keep-alive `502` EOF (`uvicorn --timeout-keep-alive 75` through SSH tunnel `shipcheck-tunnel.service` to Caddy `keepalive 30s`), added 400ms client auto-retry + friendly `#retry-btn` replacing raw `SyntaxError`, and verified plain-English `#audit-trust` provenance (with simulated AI priority & `compare_unreachable` provenance preservation).
+  - Offline test suite expanded to **71 passed** (adding blocked-`localStorage` iframe harness test).
+
 ## v1.2.20 (2026-12-13 — Peer-Feedback Hardened Release)
 - **Addressed Merry Shipmas Peer Feedback (`@ifan` & `@guoxinbo`):**
   - Fixed stale upstream keep-alive `502` EOF between `audit` and `FIX` (`uvicorn --timeout-keep-alive 75` + Caddy `keepalive 30s`), added transparent 400ms client auto-retry, and replaced raw `SyntaxError` failures with a friendly message + clickable `#retry-btn` button.

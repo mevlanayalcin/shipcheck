@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.20"
+    assert r_health.json()["version"] == "1.2.21"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -3589,13 +3589,20 @@ vm.runInNewContext(pageScript, sandboxCtx);
   assert(elements["reply-box"].textContent === "Retried FIX succeeded", "manual retry reply mismatch");
   assert(elements["audit-trust"].textContent.includes("Deterministic summary (AI fallback)"), "missing fallback AI note: " + elements["audit-trust"].textContent);
 
-  // 4. renderAudit trust provenance transitions accurately across local probe vs live Luxor VM + FIX preservation
+  // 4. renderAudit trust provenance transitions accurately across local probe vs live Luxor VM + simulated AI + FIX/compare_unreachable preservation
   const sampleAudit = { ok: true, score: 92, final_url: "https://good.example/", status_code: 200, ttfb_ms: 40, tls: { days_remaining: 80 }, security_headers: { hsts: true }, broken_links: [] };
   sandboxCtx.renderAudit(sampleAudit, { provider: "local_fallback", simulated: true, probe_ok: true }, { fallback: false, simulated: false });
-  assert(elements["audit-trust"].textContent.startsWith("Measured via isolated local probe") && elements["audit-trust"].textContent.includes("Live Nebius AI summary"), "local_fallback trust mismatch: " + elements["audit-trust"].textContent);
+  assert(elements["audit-trust"].textContent.startsWith("Measured via local subprocess probe") && elements["audit-trust"].textContent.includes("Live Nebius AI summary"), "local_fallback trust mismatch: " + elements["audit-trust"].textContent);
+
+  sandboxCtx.renderAudit(sampleAudit, { provider: "local_fallback", simulated: true, probe_ok: true }, { fallback: true, simulated: true });
+  assert(elements["audit-trust"].textContent.includes("Deterministic summary (AI key unset)"), "simulated AI branch unreachable or mismatch: " + elements["audit-trust"].textContent);
 
   sandboxCtx.renderAudit(sampleAudit, { provider: "luxor_sandbox", simulated: false, probe_ok: true }, { fallback: false, simulated: false });
   assert(elements["audit-trust"].textContent.startsWith("Verified in live Luxor Linux VM") && elements["audit-trust"].textContent.includes("Live Nebius AI summary"), "luxor live trust mismatch: " + elements["audit-trust"].textContent);
+
+  // Failed compare probe_ok=false must NOT clobber previous verified probe provenance
+  sandboxCtx.renderAudit(sampleAudit, { provider: "local_fallback", simulated: true, probe_ok: false }, null);
+  assert(elements["audit-trust"].textContent === "Verified in live Luxor Linux VM (real HTTP/TLS/header data)", "compare_unreachable clobbered provenance: " + elements["audit-trust"].textContent);
 
   sandboxCtx.renderAudit(sampleAudit, null, { fallback: true, simulated: false });
   assert(elements["audit-trust"].textContent.startsWith("Verified in live Luxor Linux VM") && elements["audit-trust"].textContent.includes("Deterministic summary (AI fallback)"), "FIX provenance preservation mismatch: " + elements["audit-trust"].textContent);
@@ -3636,6 +3643,133 @@ def test_fix_returns_deterministic_header_patches_when_nebius_fails(tmp_path, mo
     assert body["nebius"]["fallback"] is True
     assert "Strict-Transport-Security" in body["reply"]
     assert "Content-Security-Policy" in body["reply"]
+
+
+def test_ui_works_when_third_party_localstorage_throws_in_iframe(tmp_path):
+    import re
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin
+
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+    html_text = client.get("/").text
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html_text, re.S)
+    assert scripts
+    page_script = "\n".join(scripts)
+
+    harness = """
+const vm = require("vm");
+const fs = require("fs");
+const pageScript = fs.readFileSync(0, "utf8");
+
+function makeEl(id) {
+  return {
+    id, value: "", textContent: "", className: "", disabled: false, style: {}, children: [],
+    appendChild(child) { this.children.push(child); },
+  };
+}
+const elementIds = [
+  "msg-input", "send-btn", "reply-box",
+  "nb-model", "nb-lat", "nb-tps", "nb-mode",
+  "lx-title", "lx-id-label", "lx-dur-label", "lx-prov", "lx-id", "lx-dur", "lx-exit",
+  "audit-score", "audit-url", "audit-checks", "audit-trust",
+  "turns-list", "sandbox-pill", "health-box",
+];
+const elements = Object.fromEntries(elementIds.map(id => [id, makeEl(id)]));
+const seenSessionIds = [];
+const replies = [
+  {
+    reply: "Score 85/100 on merryshipmas.com",
+    intent: "audit",
+    audit: { ok: true, score: 85, final_url: "https://merryshipmas.com/", status_code: 200, ttfb_ms: 35, tls: { days_remaining: 57 }, security_headers: { "strict-transport-security": true }, broken_links: [] },
+    sandbox: { provider: "local_fallback", sandbox_id: "local-subprocess", vm_duration_ms: 19, exit_code: 0, simulated: true, probe_ok: true },
+    nebius: { model: "ds", latencyMs: 210, tokensPerSec: 120, simulated: false, fallback: false },
+  },
+  {
+    reply: "Add Content-Security-Policy header",
+    intent: "fix",
+    audit: { ok: true, score: 85, final_url: "https://merryshipmas.com/", status_code: 200, ttfb_ms: 35, tls: { days_remaining: 57 }, security_headers: { "strict-transport-security": true }, broken_links: [] },
+    sandbox: null,
+    nebius: { model: "ds", latencyMs: 180, tokensPerSec: 115, simulated: false, fallback: false },
+  },
+];
+
+let healthCalls = 0;
+let turnsCalls = 0;
+const sandboxCtx = {
+  console,
+  encodeURIComponent,
+  setTimeout: (fn) => { fn(); return 0; },
+  localStorage: {
+    getItem() { throw new Error("SecurityError: storage blocked in third-party iframe"); },
+    setItem() { throw new Error("SecurityError: storage blocked in third-party iframe"); },
+  },
+  window: { crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 10; return arr; } } },
+  crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 10; return arr; } },
+  document: {
+    getElementById: id => elements[id] || (elements[id] = makeEl(id)),
+    createElement: tag => makeEl(tag),
+    createTextNode: txt => ({ textContent: String(txt) }),
+  },
+  fetch: async (url, opts) => {
+    if (url === "/api/brain") {
+      const parsed = JSON.parse(opts.body);
+      seenSessionIds.push(parsed.session_id);
+      const next = replies.shift();
+      return { ok: true, status: 200, text: async () => JSON.stringify(next) };
+    }
+    if (String(url).startsWith("/api/turns")) {
+      turnsCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ turns: [] }) };
+    }
+    if (url === "/api/health") {
+      healthCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ ok: true, uptime_s: 1, components: { nebius_configured: true, nebius_model: "ds", luxor_configured: false, luxor_live_verified: false, linq_configured: true, linq_inbound_verified: false } }) };
+    }
+    throw new Error("Unexpected URL: " + url);
+  },
+};
+
+const vmCtx = vm.createContext(sandboxCtx);
+vm.runInContext(pageScript, vmCtx);
+
+(async () => {
+  const assert = (cond, msg) => { if (!cond) throw new Error("Iframe Storage Fallback Failed: " + msg); };
+  const flush = () => new Promise(r => setImmediate(r));
+  await flush();
+
+  const resolvedSid = vm.runInContext("sessionId", vmCtx);
+  assert(typeof resolvedSid === "string" && resolvedSid.startsWith("web_") && resolvedSid.length >= 20, "invalid sessionId: " + resolvedSid);
+  assert(healthCalls >= 1 && turnsCalls >= 1, "initial loadHealth/loadTurns skipped");
+
+  elements["msg-input"].value = "https://merryshipmas.com";
+  await vmCtx.submitBrain();
+  await flush();
+  assert(elements["audit-score"].textContent === "85/100", "audit score missing: " + elements["audit-score"].textContent);
+  assert(elements["audit-trust"].textContent.startsWith("Measured via local subprocess probe"), "trust missing: " + elements["audit-trust"].textContent);
+
+  elements["msg-input"].value = "FIX";
+  await vmCtx.submitBrain();
+  await flush();
+  assert(elements["reply-box"].textContent === "Add Content-Security-Policy header", "FIX reply missing: " + elements["reply-box"].textContent);
+  assert(seenSessionIds.length === 2 && seenSessionIds[0] === resolvedSid && seenSessionIds[0] === seenSessionIds[1], "sessionId not consistent across turns");
+
+  console.log("IFRAME_STORAGE_BLOCKED_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        input=page_script,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "IFRAME_STORAGE_BLOCKED_OK" in proc.stdout
 
 
 
