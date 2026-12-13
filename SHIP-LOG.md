@@ -1,6 +1,6 @@
 # ShipCheck — Ship Log
 
-## v1.2.11 (2026-12-13 — Operator-Handoff Release)
+## v1.2.12 (2026-12-13 — Operator-Handoff Release)
 - **Shipped & Verified Live (`https://shipcheck.188-42-81-83.sslip.io`):**
   - FastAPI service + zero-login-wall companion UI (`GET /`, `/og.svg`, `/api/health`, `/api/turns`, `POST /api/brain`, `POST /webhooks/linq`)
   - Multi-turn web auditor & CLI-style commands (`START`, `HELP`, `<url>`, `FIX`, `COMPARE <url2>`, `HEADERS`, `SSL`, `LINKS`)

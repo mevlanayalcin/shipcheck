@@ -1,4 +1,4 @@
-# ShipCheck (v1.2.11 — Operator-Handoff Release)
+# ShipCheck (v1.2.12 — Operator-Handoff Release)
 
 **Test any URL live on the web now for real HTTP/TLS/header/SEO audits & copy-paste fixes in ~8 seconds (physical iPhone iMessage round-trip & Luxor Cloud VM onboarding pending operator completion).**
 
@@ -9,7 +9,7 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.11`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.12`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption claims.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly; live Luxor VM path is untested until activated).
@@ -32,21 +32,21 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
 ## Operator Activation & Rollback Runbook
 
 ### 1. Activate Luxor Agent Cloud (`LUXOR_API_KEY`)
-1. Complete Cloudflare Turnstile (`#cf-turnstile`) + OAuth in a visible browser at `https://app.luxor.ai/auth/registration?event=merry-shipmas` or via the fresh 15-minute `luxor onboard --no-wait` URL from `bedirai-prod-2`.
-2. Set `LUXOR_API_KEY=<lx_... or tk_...>` inside `/opt/shipcheck/.env` on `bedirai-prod-2` and restart:
+1. Complete Cloudflare Turnstile (`#cf-turnstile`) + OAuth in a visible browser at `https://app.luxor.ai/auth/registration?event=merry-shipmas` or via the fresh 15-minute `luxor onboard --no-wait` URL generated on your production host.
+2. Set `LUXOR_API_KEY=<lx_... or tk_...>` inside your deployment `.env` on your production host and restart:
    ```bash
    sudo systemctl restart shipcheck.service
    ```
 3. **Post-activation checks:**
    - `curl -sS https://shipcheck.188-42-81-83.sslip.io/api/health` -> `"luxor_configured": true` (`"luxor_live_verified"` stays `false` until an actual VM audit succeeds).
    - `POST /api/brain` with `{"session_id":"verify_luxor_0001","message":"https://merryshipmas.com"}` -> verify `sandbox.provider == "luxor_sandbox"` and `sandbox.simulated == false`, then confirm `/api/health` shows `"luxor_live_verified": true`. If `sandbox.provider == "local_fallback"` or `"luxor_live_verified": false`, roll back.
-4. **Rollback:** Clear or remove `LUXOR_API_KEY=` in `/opt/shipcheck/.env` and run `sudo systemctl restart shipcheck.service`.
+4. **Rollback:** Clear or remove `LUXOR_API_KEY=` in your deployment `.env` and run `sudo systemctl restart shipcheck.service`.
 
 ### 2. Verify Physical iPhone SMS Round-Trip (`LINQ_INBOUND_VERIFIED`)
 1. On allowlisted iPhone (`+90•••3640`), send `START`, `https://merryshipmas.com`, `FIX`, and `COMPARE https://stripe.com` to `+12055030508`.
-2. **Pre-promotion checks:** Confirm replies arrive on iPhone and `/opt/shipcheck/shipcheck.db` records real `webhook_deliveries` rows with `status = 'delivered'`.
-3. Only AFTER physical SMS replies succeed, set `LINQ_INBOUND_VERIFIED=true` in `/opt/shipcheck/.env` (keep `LINQ_LINE_MODE=shared` unless upgraded to a Dedicated line) and run `sudo systemctl restart shipcheck.service`.
-4. **Rollback:** Set `LINQ_INBOUND_VERIFIED=false` in `/opt/shipcheck/.env` and run `sudo systemctl restart shipcheck.service`.
+2. **Pre-promotion checks:** Confirm replies arrive on iPhone and your deployment `shipcheck.db` records real `webhook_deliveries` rows with `status = 'delivered'`.
+3. Only AFTER physical SMS replies succeed, set `LINQ_INBOUND_VERIFIED=true` in your deployment `.env` (keep `LINQ_LINE_MODE=shared` unless upgraded to a Dedicated line) and run `sudo systemctl restart shipcheck.service`.
+4. **Rollback:** Set `LINQ_INBOUND_VERIFIED=false` in your deployment `.env` and run `sudo systemctl restart shipcheck.service`.
 
 ### 3. Telemetry Hygiene
 - Keep the single synthetic `probe_verify` ping (`real_users: 1`) disclosed as non-organic (or request organizer removal/annotation) in every submission note.

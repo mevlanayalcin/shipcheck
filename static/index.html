@@ -335,10 +335,15 @@
         const linqStatus = c.linq_inbound_verified
           ? "live iMessage verified"
           : (c.linq_configured ? `webhook ready (${c.linq_line_mode || "shared"} line — physical SMS pending)` : "unconfigured");
+        const luxorStatus = c.luxor_live_verified
+          ? "live VM (verified run)"
+          : (c.luxor_configured
+              ? "key set, awaiting first verified VM run, local probe fallback active"
+              : "local fallback (Turnstile/OAuth pending)");
         const rows = [
           ["service: ", h.ok ? "ok" : "down", ` (${h.uptime_s}s)`],
           ["nebius: ", c.nebius_configured ? "live" : "mock", ` (${c.nebius_model})`],
-          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback (Turnstile/OAuth pending)", ""],
+          ["luxor: ", luxorStatus, ""],
           ["linq: ", linqStatus, c.linq_contact_allowlist_required ? " (allowlist required)" : ""],
         ];
         for (const [label, strongText, suffix] of rows) {

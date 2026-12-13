@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.11"
+    assert r_health.json()["version"] == "1.2.12"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -883,6 +883,7 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     assert health["components"]["linq_line_mode"] == "shared"
     assert health["components"]["linq_contact_allowlist_required"] is True
     assert health["components"]["luxor_live_verified"] is False
+    assert 'c.luxor_configured ? "live VM"' not in body
 
     # Key configured BEFORE verified Luxor execution must NOT advertise live VM yet
     app_pending_luxor = create_app(
@@ -892,6 +893,9 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     pend_client = TestClient(app_pending_luxor)
     pend_home = pend_client.get("/").text
     assert "Luxor Key Set (Pending Verified VM Run)" in pend_home
+    assert 'c.luxor_configured ? "live VM"' not in pend_home
+    assert "c.luxor_live_verified" in pend_home
+    assert "key set, awaiting first verified VM run, local probe fallback active" in pend_home
     assert "Luxor Sandbox Receipt" not in pend_home
     assert "Luxor Linux Sandbox + Nebius AI." not in pend_client.get("/og.svg").text
     assert pend_client.get("/api/health").json()["components"]["luxor_configured"] is True
@@ -1964,6 +1968,7 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
     assert terminated == ["sb_mock_1"]
     assert all(k.get("timeout") is not None and k["timeout"] <= 5.0 for k in create_kwargs_list)
     assert all(k.get("max_duration") == 600 and k.get("idle_timeout_minutes") == 5 for k in create_kwargs_list)
+    assert all(k.get("allow_inbound") is False for k in create_kwargs_list)
     assert out["sandbox"]["provider"] == "luxor_sandbox"
     assert out["sandbox"]["sandbox_id"] == "sb_mock_2"
     assert out["sandbox"]["simulated"] is False

@@ -6,6 +6,7 @@ import asyncio
 import html
 import json
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -38,7 +39,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.11"
+APP_VERSION = "1.2.12"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -417,7 +418,7 @@ def create_app(
                     cancel_event=claim_cancel,
                 )
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, sqlite3.OperationalError):
             claim_cancel.set()
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded claiming delivery")
 
@@ -695,7 +696,7 @@ def create_app(
             )
         except HTTPException:
             raise
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, sqlite3.OperationalError):
             if not send_started:
                 try:
                     if reply_saved:

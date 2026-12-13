@@ -479,6 +479,7 @@ class LuxorSandboxRunner:
                         auth_token=self.settings.luxor_api_key,
                         cpu_cores=2,
                         memory_mb=2048,
+                        allow_inbound=False,
                         allow_outbound=True,
                         max_duration=600,
                         idle_timeout_minutes=5,
