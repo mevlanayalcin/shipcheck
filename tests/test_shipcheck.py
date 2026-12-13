@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.17"
+    assert r_health.json()["version"] == "1.2.18"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -1403,7 +1403,7 @@ def test_cached_retry_preserves_newer_stop_opt_out(tmp_path, monkeypatch):
     assert r_retry.status_code == 200 and r_retry.json()["opt_out"] is True
     assert app.state.store.is_opted_out("linq:chat_opt_race") is True
     assert app.state.store.get_delivery("wh_race_old")["status"] == "opt_out"
-    assert len(sent_texts) == 1  # only the initial 502 attempt ran
+    assert len(sent_texts) == 1  # only the initial 429 attempt ran
 
 
 def test_permanent_403_and_disabled_send_record_distinct_status_and_skip_telemetry(tmp_path, monkeypatch):
@@ -2255,23 +2255,41 @@ def test_child_subprocess_external_network_is_blocked_in_offline_suite():
         )
         assert proc_x32.returncode == 0, f"stdout={proc_x32.stdout} stderr={proc_x32.stderr}"
 
-    # 7. Thread-wide TSYNC covers ALREADY-EXISTING sibling threads started before seccomp installation
-    import pathlib
-    tests_dir = str(pathlib.Path(__file__).resolve().parent)
+    # 7. Discriminating TSYNC test: pre-existing sibling thread observes a NEW errno (EACCES=13) on AF_NETLINK
     tsync_script = (
-        f"import socket, sys, threading\nsys.path.insert(0, {tests_dir!r})\n"
-        "import conftest\nconftest._SECCOMP_INSTALLED = False\n"
+        "import ctypes, errno, platform, socket, struct, sys, threading\n"
+        "arch = platform.machine().lower()\n"
+        "audit_arch, sys_socket, sys_seccomp = (0xC000003E, 41, 317) if arch in ('x86_64', 'amd64') else (0xC00000B7, 198, 277)\n"
         "ready = threading.Event(); go = threading.Event(); res = []\n"
         "def worker():\n"
+        "    s0 = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); s0.close()\n"
         "    ready.set(); go.wait(timeout=3.0)\n"
         "    try:\n"
-        "        socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
-        "        res.append('OPEN')\n"
-        "    except PermissionError:\n"
-        "        res.append('EPERM')\n"
+        "        s1 = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0); s1.close()\n"
+        "        res.append(('OPEN', 0))\n"
+        "    except OSError as exc:\n"
+        "        res.append((type(exc).__name__, exc.errno))\n"
         "t = threading.Thread(target=worker); t.start(); assert ready.wait(timeout=2.0)\n"
-        "conftest._install_kernel_egress_seccomp(); go.set(); t.join(timeout=2.0)\n"
-        "print(res); sys.exit(0 if res == ['EPERM'] else 2)"
+        "prog = [\n"
+        "    (0x20, 0, 0, 4),\n"
+        "    (0x15, 0, 5, audit_arch),\n"
+        "    (0x20, 0, 0, 0),\n"
+        "    (0x15, 0, 3, sys_socket),\n"
+        "    (0x20, 0, 0, 16),\n"
+        "    (0x15, 0, 1, socket.AF_NETLINK),\n"
+        "    (0x06, 0, 0, 0x00050000 | errno.EACCES),\n"
+        "    (0x06, 0, 0, 0x7FFF0000),\n"
+        "]\n"
+        "raw = b''.join(struct.pack('HBBI', *ins) for ins in prog)\n"
+        "buf = ctypes.create_string_buffer(raw)\n"
+        "class F(ctypes.Structure):\n"
+        "    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]\n"
+        "fp = F(len(prog), ctypes.addressof(buf))\n"
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
+        "assert libc.prctl(38, 1, 0, 0, 0) == 0\n"
+        "assert libc.syscall(sys_seccomp, 1, 1, ctypes.byref(fp)) == 0\n"
+        "go.set(); t.join(timeout=2.0)\n"
+        "print(res); sys.exit(0 if res == [('PermissionError', errno.EACCES)] else 2)"
     )
     proc_tsync = subprocess.run(
         [sys.executable, "-I", "-c", tsync_script],
@@ -3072,7 +3090,6 @@ def test_durable_transient_journal_prevents_premature_duplicate_and_survives_res
     monkeypatch.setattr("app.main.send_reply", mock_send)
 
     # Simulate SQLite release failing AND background task not landing before immediate retry
-    orig_release = app.state.store.release_delivery_transient
     monkeypatch.setattr(
         app.state.store,
         "release_delivery_transient",
@@ -3105,10 +3122,6 @@ def test_durable_transient_journal_prevents_premature_duplicate_and_survives_res
         assert app.state.store.get_delivery("id_dur_1")["status"] == "delivered"
 
     # Restart recovery: fresh Store converges durable 'failed_transient' without touching true ambiguous 'sending'
-    s_boot = Store(db_file)
-    s_boot.save_delivery("id_rst_1", "sending", reply_text="R1", intent="start")
-    r_rst1 = s_boot.get_delivery("id_rst_1")
-    assert s_boot.claim_delivery("id_rst_1", lease_token="tok_rst_1")[0] == "terminal" or True
     s_boot2 = Store(str(tmp_path / "restart_check.db"))
     _, _, t_rst = s_boot2.claim_delivery("id_rst_a", lease_token="tok_a")
     s_boot2.save_delivery("id_rst_a", "sending", reply_text="Cached A", intent="start", lease_token=t_rst)
@@ -3120,7 +3133,6 @@ def test_durable_transient_journal_prevents_premature_duplicate_and_survives_res
     s_restarted = Store(str(tmp_path / "restart_check.db"))
     assert s_restarted.get_delivery("id_rst_a")["status"] == "failed_transient"
     assert s_restarted.get_delivery("id_rst_amb")["status"] == "sending"
-    assert orig_release  # keep linter reference clean
 
 
 def test_ambiguous_5xx_and_delivered_finalize_contention_reconciles_without_resend(tmp_path, monkeypatch):
@@ -3200,6 +3212,65 @@ def test_ambiguous_5xx_and_delivered_finalize_contention_reconciles_without_rese
         r_del_dup = client.post("/webhooks/linq", content=raw_del, headers=hdrs_del)
         assert r_del_dup.status_code == 200 and r_del_dup.json()["duplicate"] is True
         assert send_calls == 2
+
+
+def test_concurrent_retry_during_active_send_gets_503_then_recovers_after_429(tmp_path, monkeypatch):
+    import threading
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=4.0)
+
+    in_send = threading.Event()
+    finish_send = threading.Event()
+    send_calls = 0
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            in_send.set()
+            await asyncio.to_thread(finish_send.wait, 3.0)
+            return {"sent": False, "status_code": 429, "transient": True, "ambiguous": False, "body": "rate limit"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_ovl_1",
+        "direction": "inbound",
+        "chat": {"id": "chat_ovl_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550151"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "id_ovl_1", now, raw)
+
+    with TestClient(app) as client:
+        r1_box = []
+
+        def run_first():
+            r1_box.append(client.post("/webhooks/linq", content=raw, headers=hdrs))
+
+        t1 = threading.Thread(target=run_first, daemon=True)
+        t1.start()
+        assert in_send.wait(timeout=2.0)
+
+        # Overlapping concurrent retry during active send MUST get 503 (NOT premature 200 duplicate!)
+        r_overlap = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_overlap.status_code == 503
+
+        # Finish active send with 429 -> first call returns 503 and transitions to failed_transient
+        finish_send.set()
+        t1.join(timeout=3.0)
+        assert len(r1_box) == 1 and r1_box[0].status_code == 503
+        assert app.state.store.get_delivery("id_ovl_1")["status"] == "failed_transient"
+
+        # Retry succeeds once cleanly
+        r_retry = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_retry.status_code == 200
+        assert send_calls == 2
+        assert app.state.store.get_delivery("id_ovl_1")["status"] == "delivered"
 
 
 

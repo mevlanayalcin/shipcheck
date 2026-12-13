@@ -34,9 +34,31 @@ class Store:
     def __init__(self, db_path: str = "./shipcheck.db") -> None:
         self.db_path = db_path
         self._lock = threading.Lock()
+        self._outcomes_lock = threading.Lock()
+        self._active_sends_lock = threading.Lock()
+        self._active_sends: dict[str, str] = {}
         self._outcomes_dir: Path | None = Path(f"{db_path}.outcomes") if db_path != ":memory:" else None
         self._init_schema()
         self.reconcile_all_durable_outcomes()
+
+    def begin_active_send(self, webhook_id: str, lease_token: str) -> None:
+        if not webhook_id or not lease_token:
+            return
+        with self._active_sends_lock:
+            self._active_sends[webhook_id] = lease_token
+
+    def end_active_send(self, webhook_id: str, lease_token: str) -> None:
+        if not webhook_id or not lease_token:
+            return
+        with self._active_sends_lock:
+            if self._active_sends.get(webhook_id) == lease_token:
+                self._active_sends.pop(webhook_id, None)
+
+    def is_active_send(self, webhook_id: str, lease_token: str) -> bool:
+        if not webhook_id or not lease_token:
+            return False
+        with self._active_sends_lock:
+            return self._active_sends.get(webhook_id) == lease_token
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=2.0, check_same_thread=False)
@@ -203,23 +225,24 @@ class Store:
         path = self._outcome_path(webhook_id)
         if path is None or not lease_token:
             return
-        self._outcomes_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {
-                "webhook_id": webhook_id,
-                "lease_token": lease_token,
-                "status": status,
-                "reply_text": reply_text,
-                "intent": intent,
-                "recorded_at": time.time(),
-            }
-        )
-        tmp = self._outcomes_dir / f".{path.stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        with self._outcomes_lock:
+            self._outcomes_dir.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "webhook_id": webhook_id,
+                    "lease_token": lease_token,
+                    "status": status,
+                    "reply_text": reply_text,
+                    "intent": intent,
+                    "recorded_at": time.time(),
+                }
+            )
+            tmp = self._outcomes_dir / f".{path.stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
 
     def _read_durable_outcome(self, webhook_id: str) -> dict[str, Any] | None:
         path = self._outcome_path(webhook_id)
@@ -236,16 +259,19 @@ class Store:
     def clear_durable_outcome(self, webhook_id: str, *, lease_token: str | None = None) -> None:
         """Remove durable outcome journal entry (fenced by lease_token if provided)."""
         path = self._outcome_path(webhook_id)
-        if path is None or not path.exists():
+        if path is None:
             return
-        if lease_token is not None:
-            cur = self._read_durable_outcome(webhook_id)
-            if cur is not None and cur.get("lease_token") != lease_token:
+        with self._outcomes_lock:
+            if not path.exists():
                 return
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+            if lease_token is not None:
+                cur = self._read_durable_outcome(webhook_id)
+                if cur is not None and cur.get("lease_token") != lease_token:
+                    return
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
 
     def reconcile_durable_outcome(self, webhook_id: str) -> bool:
         """Reconcile a pending durable outcome journal entry into SQLite under lease fencing."""
@@ -414,6 +440,10 @@ class Store:
                         prior["status"] = d_status
                         self.clear_durable_outcome(webhook_id, lease_token=prior["lease_token"])
                         return "terminal", prior, ""
+
+                if prior and prior["status"] == "sending" and self.is_active_send(webhook_id, prior["lease_token"]):
+                    conn.execute("ROLLBACK")
+                    return "in_flight", prior, ""
 
                 if prior and prior["status"] in TERMINAL_DELIVERY_STATUSES:
                     conn.execute("ROLLBACK")

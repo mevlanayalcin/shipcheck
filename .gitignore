@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 *.db
+*.db.outcomes/
 *.sqlite
 __pycache__/
 *.py[cod]

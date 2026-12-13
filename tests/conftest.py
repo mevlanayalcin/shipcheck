@@ -31,8 +31,12 @@ _SECCOMP_INSTALLED = False
 def _install_kernel_egress_seccomp() -> None:
     """Install irreversible Linux seccomp-bpf filter denying AF_INET/AF_INET6 sockets process-tree-wide."""
     global _SECCOMP_INSTALLED
-    if _SECCOMP_INSTALLED or not sys.platform.startswith("linux"):
+    if _SECCOMP_INSTALLED:
         return
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError(
+            f"Offline test suite requires Linux kernel seccomp-bpf TSYNC (unsupported platform: {sys.platform})"
+        )
 
     arch = platform.machine().lower()
     if arch in {"x86_64", "amd64"}:

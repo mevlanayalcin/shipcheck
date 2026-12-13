@@ -40,7 +40,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.17"
+APP_VERSION = "1.2.18"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -522,6 +522,7 @@ def create_app(
         reply_saved = False
         send_started = False
         send_confirmed_transient = False
+        active_send_registered = False
         barrier_cancel = threading.Event()
 
         try:
@@ -672,6 +673,8 @@ def create_app(
                 )
                 raise HTTPException(status_code=503, detail="Webhook deadline exhausted before outbound send")
 
+            store.begin_active_send(webhook_id, lease_token)
+            active_send_registered = True
             barrier = await _bounded(
                 asyncio.to_thread(
                     store.acquire_send_barrier,
@@ -881,6 +884,9 @@ def create_app(
                 else:
                     _schedule_claim_reconcile(webhook_id, lease_token)
             raise
+        finally:
+            if active_send_registered:
+                store.end_active_send(webhook_id, lease_token)
 
         telemetry_status = _schedule_telemetry(sender_handle or chat_id_raw, intent)
         return JSONResponse(
