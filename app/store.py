@@ -197,6 +197,9 @@ class Store:
                 return "cancelled", None, ""
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if cancel_event is not None and cancel_event.is_set():
+                    conn.rollback()
+                    return "cancelled", None, ""
                 row = conn.execute(
                     "SELECT webhook_id, status, reply_text, intent, updated_at, lease_token FROM webhook_deliveries WHERE webhook_id = ?",
                     (webhook_id,),
@@ -244,6 +247,9 @@ class Store:
                     """,
                     (now_ts - RETENTION_SECONDS,),
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    conn.rollback()
+                    return "cancelled", None, ""
                 return "claimed", prior, token
 
     def clear_delivery_claim(self, webhook_id: str, *, lease_token: str | None = None) -> bool:

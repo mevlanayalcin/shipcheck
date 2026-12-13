@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.10"
+    assert r_health.json()["version"] == "1.2.11"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -784,11 +784,15 @@ def test_linq_live_reply_mocked_200(tmp_path, monkeypatch):
     assert any("/chats/chat_live_200/messages" in p["url"] for p in posted)
 
 
-def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path):
+def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path, monkeypatch):
+    import sys
+    import types
     from app.luxor_runner import LuxorSandboxRunner
 
     assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="")).luxor_enabled is False
-    assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="lx_test_key")).luxor_enabled is True
+    r_key = LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="lx_test_key"))
+    assert r_key.luxor_enabled is True
+    assert r_key.luxor_live_verified is False
     assert LuxorSandboxRunner(_make_settings(tmp_path, luxor_api_key="tk_test_key")).luxor_enabled is True
 
     app_local = create_app(_make_settings(tmp_path, luxor_api_key=""), probe_override=_fake_probe)
@@ -796,9 +800,44 @@ def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path):
     assert "live URL probe" in r_local.json()["reply"]
     assert "Luxor Linux VM sandbox" not in r_local.json()["reply"]
 
-    app_luxor = create_app(_make_settings(tmp_path, luxor_api_key="lx_live_token"), probe_override=_fake_probe)
-    r_luxor = TestClient(app_luxor).post("/api/brain", json={"message": "START", "session_id": "sess_copy_luxor1"})
-    assert "Luxor Linux VM sandbox" in r_luxor.json()["reply"]
+    # Having a key set alone must NOT claim live Luxor VM in welcome copy until execution verifies it
+    app_luxor = create_app(_make_settings(tmp_path, luxor_api_key="lx_live_token"))
+    lux_client = TestClient(app_luxor)
+    r_before = lux_client.post("/api/brain", json={"message": "START", "session_id": "sess_copy_luxor1"})
+    assert "live URL probe" in r_before.json()["reply"]
+    assert "Luxor Linux VM sandbox" not in r_before.json()["reply"]
+
+    # After a real mocked luxor_sandbox execution succeeds, luxor_live_verified becomes True
+    class _OkRes:
+        ok = True
+        exit_code = 0
+        stdout_text = json.dumps({
+            "ok": True, "url": "https://example.com", "final_url": "https://example.com/",
+            "status_code": 200, "ttfb_ms": 20, "score": 95,
+            "tls": {"enabled": True, "days_remaining": 60, "issuer": "Let's Encrypt"},
+            "security_headers": {"strict-transport-security": True},
+            "seo": {}, "login_wall": False, "links_checked": 0, "broken_links": [], "issues": [],
+        })
+
+    class _OkSb:
+        id = "sb_ver_1"
+        def exec(self, *args, **kwargs): return _OkRes()
+        def terminate(self): pass
+
+    fake_mod = types.ModuleType("luxor_ai")
+    fake_mod.Sandbox = types.SimpleNamespace(create=lambda **kw: _OkSb())
+    monkeypatch.setitem(sys.modules, "luxor_ai", fake_mod)
+    monkeypatch.setattr(app_luxor.state.nebius, "complete", lambda **kw: asyncio.sleep(0, result={
+        "text": "Score 95/100",
+        "telemetry": {"model": "mock", "latencyMs": 1, "tokensPerSec": 1.0, "simulated": True, "fallback": False},
+    }))
+
+    r_audit = lux_client.post("/api/brain", json={"message": "https://example.com", "session_id": "sess_copy_luxor1"})
+    assert r_audit.status_code == 200 and r_audit.json()["sandbox"]["provider"] == "luxor_sandbox"
+    assert app_luxor.state.luxor.luxor_live_verified is True
+
+    r_after = lux_client.post("/api/brain", json={"message": "START", "session_id": "sess_copy_luxor2"})
+    assert "Luxor Linux VM sandbox" in r_after.json()["reply"]
 
 
 def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path):
@@ -843,15 +882,28 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     assert health["components"]["linq_inbound_verified"] is False
     assert health["components"]["linq_line_mode"] == "shared"
     assert health["components"]["linq_contact_allowlist_required"] is True
+    assert health["components"]["luxor_live_verified"] is False
 
-    app_live = create_app(
-        _make_settings(tmp_path, db_path=str(tmp_path / "live.db"), luxor_api_key="lx_live", linq_inbound_verified=True, linq_line_mode="dedicated"),
+    # Key configured BEFORE verified Luxor execution must NOT advertise live VM yet
+    app_pending_luxor = create_app(
+        _make_settings(tmp_path, db_path=str(tmp_path / "pending_luxor.db"), luxor_api_key="lx_live", linq_inbound_verified=True, linq_line_mode="dedicated"),
         probe_override=_fake_probe,
     )
-    live_client = TestClient(app_live)
-    assert "Luxor Sandbox Receipt" in live_client.get("/").text
-    assert "Text START on iMessage" in live_client.get("/").text
-    assert "Text START on iMessage" in live_client.get("/og.svg").text
+    pend_client = TestClient(app_pending_luxor)
+    pend_home = pend_client.get("/").text
+    assert "Luxor Key Set (Pending Verified VM Run)" in pend_home
+    assert "Luxor Sandbox Receipt" not in pend_home
+    assert "Luxor Linux Sandbox + Nebius AI." not in pend_client.get("/og.svg").text
+    assert pend_client.get("/api/health").json()["components"]["luxor_configured"] is True
+    assert pend_client.get("/api/health").json()["components"]["luxor_live_verified"] is False
+
+    # Once live Luxor execution is verified, UI/OG/health promote Luxor Sandbox Receipt
+    app_pending_luxor.state.luxor._live_verified = True
+    assert "Luxor Sandbox Receipt" in pend_client.get("/").text
+    assert "Luxor Linux Sandbox + Nebius AI." in pend_client.get("/og.svg").text
+    assert pend_client.get("/api/health").json()["components"]["luxor_live_verified"] is True
+    assert "Text START on iMessage" in pend_client.get("/").text
+    assert "Text START on iMessage" in pend_client.get("/og.svg").text
 
 
 def test_compare_unreachable_preserves_previous_audit(tmp_path):
@@ -2018,16 +2070,22 @@ def test_luxor_hung_create_times_out_opens_circuit_and_falls_back_to_local_probe
 
     async def _run():
         try:
+            # Launch 2 concurrent audits while Sandbox.create hangs: neither starves, both use local_fallback
             t0 = time.perf_counter()
-            out1 = await runner.audit("https://example.com")
-            dt1 = time.perf_counter() - t0
-            assert dt1 < 1.0
-            assert out1["sandbox"]["provider"] == "local_fallback"
-            assert out1["sandbox"]["simulated"] is True
-            assert "timed out or failed" in out1["sandbox"]["note"]
-            assert create_calls == 1
+            out_a, out_b = await asyncio.gather(
+                runner.audit("https://example.com"),
+                runner.audit("https://example.com"),
+            )
+            dt_conc = time.perf_counter() - t0
+            assert dt_conc < 1.0
+            for res in (out_a, out_b):
+                assert res["sandbox"]["provider"] == "local_fallback"
+                assert res["sandbox"]["simulated"] is True
+            notes = {out_a["sandbox"]["note"], out_b["sandbox"]["note"]}
+            assert any("busy" in n or "circuit open" in n or "timed out" in n for n in notes)
+            assert runner.luxor_live_verified is False
 
-            # Second call immediately hits open circuit breaker without queueing on hung _sync_lock
+            # Subsequent call hits open circuit immediately
             t1 = time.perf_counter()
             out2 = await runner.audit("https://example.com")
             dt2 = time.perf_counter() - t1
@@ -2035,10 +2093,81 @@ def test_luxor_hung_create_times_out_opens_circuit_and_falls_back_to_local_probe
             assert out2["sandbox"]["provider"] == "local_fallback"
             assert "circuit open" in out2["sandbox"]["note"]
             assert create_calls == 1
+
+            # Shutdown close_sync must be strictly bounded even while hung SDK thread is still blocked
+            t_close = time.perf_counter()
+            runner.close_sync(timeout_sec=0.2)
+            assert (time.perf_counter() - t_close) < 0.35
         finally:
             unblock_hung.set()
 
     asyncio.run(_run())
+
+
+def test_sqlite_writer_contention_rolls_back_cancelled_claim_no_orphan(tmp_path):
+    import sqlite3
+    import threading
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=False)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=0.35)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_sql_writer",
+        "direction": "inbound",
+        "chat": {"id": "chat_sql_writer", "is_group": False},
+        "sender_handle": {"handle": "+14155550177"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_sql_writer_1", now, raw)
+
+    writer_locked = threading.Event()
+    release_writer = threading.Event()
+
+    def hold_sqlite_writer():
+        conn = sqlite3.connect(cfg.db_path, timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            writer_locked.set()
+            release_writer.wait(timeout=2.0)
+            conn.commit()
+        finally:
+            conn.close()
+
+    with TestClient(app) as client:
+        t = threading.Thread(target=hold_sqlite_writer, daemon=True)
+        t.start()
+        assert writer_locked.wait(timeout=1.0)
+        try:
+            t0 = time.perf_counter()
+            r_503 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+            dt = time.perf_counter() - t0
+        finally:
+            release_writer.set()
+            t.join(timeout=2.0)
+
+        assert r_503.status_code == 503
+        assert dt < 0.85
+        # Cancelled after blocking on BEGIN IMMEDIATE must roll back cleanly (zero orphan claim!)
+        assert app.state.store.get_delivery("wh_sql_writer_1") is None
+        r_retry = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_retry.status_code == 200
+        assert r_retry.json()["intent"] == "start"
+
+
+def test_child_subprocess_external_network_is_blocked_in_offline_suite():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import socket; socket.getaddrinfo('nonlocal-blocked.org', 80)"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode != 0
+    assert "External network/DNS blocked" in proc.stderr
 
 
 

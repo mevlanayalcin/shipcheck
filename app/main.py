@@ -38,7 +38,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.10"
+APP_VERSION = "1.2.11"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -168,7 +168,7 @@ def create_app(
         phone_display = cfg.linq_phone_number or "Sandbox activating soon — use Web Tester below"
         sms_href = f"sms:{cfg.linq_phone_number}?&body=START" if cfg.linq_phone_number else "#web-tester"
         public_sms_open = cfg.linq_inbound_verified and cfg.linq_line_mode == "dedicated"
-        if luxor.luxor_enabled:
+        if luxor.luxor_live_verified:
             page_title = "ShipCheck — Instant Luxor Linux Sandbox Audit"
             hero_lead = "Text any URL to ShipCheck or test live below." if public_sms_open else "Paste any URL below."
             meta_desc = (
@@ -186,6 +186,20 @@ def create_app(
             duration_label = "vm_duration_ms"
             runner_busy_text = "Executing Luxor sandbox check + Nebius synthesis..."
             url_cmd_desc = "Full Luxor Linux sandbox audit + score"
+        elif luxor.luxor_enabled:
+            page_title = "ShipCheck — Instant Live Website & App Auditor"
+            meta_desc = (
+                "Test any URL live below for HTTP status, TTFB, TLS expiry, security headers, SEO, and "
+                "broken links, summarized into concrete fixes by Nebius open models."
+            )
+            og_desc = "Instant live URL audit (HTTP, TLS, headers, SEO, broken links) + exact fixes in under 10 seconds. Zero login wall."
+            runner_desc = "with Luxor key set (awaiting first verified Cloud VM run; local probe fallback active)"
+            receipt_title = "Probe Execution Receipt"
+            sandbox_pill = "Luxor Key Set (Pending Verified VM Run)"
+            sandbox_id_label = "runner_id"
+            duration_label = "probe_duration_ms"
+            runner_busy_text = "Executing live URL probe + Nebius synthesis..."
+            url_cmd_desc = "Full live URL/TLS/header/SEO probe + score"
         else:
             page_title = "ShipCheck — Instant Live Website & App Auditor"
             meta_desc = (
@@ -263,7 +277,7 @@ def create_app(
 
     @app.api_route("/og.svg", methods=["GET", "HEAD"])
     async def og_image() -> Response:
-        subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live URL Probe + Nebius AI."
+        subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_live_verified else "Live URL Probe + Nebius AI."
         public_sms_open = cfg.linq_inbound_verified and cfg.linq_line_mode == "dedicated"
         if public_sms_open:
             cta = "Text START on iMessage"
@@ -304,6 +318,7 @@ def create_app(
                     "linq_inbound_verified": cfg.linq_inbound_verified,
                     "linq_contact_allowlist_required": cfg.linq_line_mode == "shared",
                     "luxor_configured": luxor.luxor_enabled,
+                    "luxor_live_verified": luxor.luxor_live_verified,
                     "luxor_sandbox_id": luxor.current_sandbox_id,
                     "nebius_configured": bool(cfg.nebius_api_key),
                     "nebius_model": cfg.nebius_model_id,

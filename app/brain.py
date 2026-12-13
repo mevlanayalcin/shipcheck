@@ -103,7 +103,7 @@ class ShipCheckBrain:
         self.nebius = nebius
 
     def _runner_label(self) -> str:
-        return "Luxor Linux VM sandbox" if self.luxor.luxor_enabled else "live URL probe"
+        return "Luxor Linux VM sandbox" if self.luxor.luxor_live_verified else "live URL probe"
 
     def _welcome_reply(self) -> str:
         return (
