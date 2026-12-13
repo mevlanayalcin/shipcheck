@@ -132,11 +132,15 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
     client = TestClient(app)
 
-    # 1. Zero login wall on GET / with one-tap sms: START button
+    # 1. Zero login wall on GET/HEAD / with one-tap sms: START button & OG image
     r_home = client.get("/")
     assert r_home.status_code == 200
     assert "sms:+14155550100?&amp;body=START" in r_home.text or "sms:+14155550100?&body=START" in r_home.text
     assert "/api/brain" in r_home.text
+    assert client.head("/").status_code == 200
+    r_og = client.get("/og.svg")
+    assert r_og.status_code == 200
+    assert "image/svg+xml" in r_og.headers["content-type"]
 
     # 2. Health endpoint
     r_health = client.get("/api/health")

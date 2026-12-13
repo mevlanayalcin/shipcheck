@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .brain import ShipCheckBrain
@@ -51,7 +51,7 @@ def create_app(
     app.state.nebius = nebius
     app.state.brain = brain
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         html_path = STATIC_DIR / "index.html"
         raw_html = html_path.read_text(encoding="utf-8")
@@ -71,6 +71,21 @@ def create_app(
             .replace("__UJS_SLOT__", ujs_tag)
         )
         return HTMLResponse(content=rendered, status_code=200)
+
+    @app.api_route("/og.svg", methods=["GET", "HEAD"])
+    async def og_image() -> Response:
+        svg = """<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#0b0f17"/>
+  <rect x="64" y="64" width="1072" height="502" rx="28" fill="#121826" stroke="#24304a" stroke-width="2"/>
+  <circle cx="122" cy="130" r="10" fill="#22c55e"/>
+  <text x="150" y="139" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="32" font-weight="700">ShipCheck</text>
+  <text x="108" y="250" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="60" font-weight="800">Text any URL.</text>
+  <text x="108" y="325" fill="#93c5fd" font-family="system-ui,sans-serif" font-size="52" font-weight="700">Linux Sandbox Audit in ~8s.</text>
+  <text x="108" y="405" fill="#93a4bf" font-family="monospace" font-size="26">HTTP · TLS · Security Headers · SEO · Broken Links · Copy-Paste FIX</text>
+  <rect x="108" y="455" width="320" height="54" rx="12" fill="#3b82f6"/>
+  <text x="136" y="490" fill="#ffffff" font-family="system-ui,sans-serif" font-size="24" font-weight="700">Text START on iMessage</text>
+</svg>"""
+        return Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/api/health")
     async def health() -> JSONResponse:
