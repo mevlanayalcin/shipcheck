@@ -111,7 +111,7 @@
       <div class="brand"><span class="dot"></span> ShipCheck</div>
       <div class="pills">
         <span class="pill">__LINQ_PILL__</span>
-        <span class="pill">__SANDBOX_PILL__</span>
+        <span class="pill" id="sandbox-pill">__SANDBOX_PILL__</span>
         <span class="pill">Nebius: __NEBIUS_MODEL__</span>
       </div>
     </div>
@@ -158,10 +158,10 @@
               <div>mode: <span id="nb-mode">waiting</span></div>
             </div>
             <div class="badge-card" id="luxor-badge">
-              <div class="badge-title">__RECEIPT_TITLE__</div>
+              <div class="badge-title" id="lx-title">__RECEIPT_TITLE__</div>
               <div>provider: <span id="lx-prov">-</span></div>
-              <div>__SANDBOX_ID_LABEL__: <span id="lx-id">-</span></div>
-              <div>__DURATION_LABEL__: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
+              <div><span id="lx-id-label">__SANDBOX_ID_LABEL__</span>: <span id="lx-id">-</span></div>
+              <div><span id="lx-dur-label">__DURATION_LABEL__</span>: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
             </div>
           </div>
         </section>
@@ -241,8 +241,10 @@
         renderLuxor(data.sandbox);
         renderAudit(data.audit);
         loadTurns();
+        loadHealth();
       } catch (err) {
         box.textContent = "Request failed: " + err;
+        loadHealth();
       } finally {
         btn.disabled = false;
         btn.textContent = "Run";
@@ -269,6 +271,13 @@
 
     function renderLuxor(sb) {
       if (!sb) return;
+      const isLiveLuxor = sb.provider === "luxor_sandbox" && sb.simulated === false;
+      const titleEl = document.getElementById("lx-title");
+      const idLbl = document.getElementById("lx-id-label");
+      const durLbl = document.getElementById("lx-dur-label");
+      if (titleEl) titleEl.textContent = isLiveLuxor ? "Luxor Sandbox Receipt" : "Probe Execution Receipt";
+      if (idLbl) idLbl.textContent = isLiveLuxor ? "sandbox_id" : "runner_id";
+      if (durLbl) durLbl.textContent = isLiveLuxor ? "vm_duration_ms" : "probe_duration_ms";
       document.getElementById("lx-prov").textContent = sb.provider || "-";
       document.getElementById("lx-id").textContent = sb.sandbox_id || "-";
       document.getElementById("lx-dur").textContent = sb.vm_duration_ms ?? "-";
@@ -330,6 +339,12 @@
         const res = await fetch("/api/health");
         const h = await res.json();
         const c = h.components || {};
+        const pillEl = document.getElementById("sandbox-pill");
+        if (pillEl) {
+          pillEl.textContent = c.luxor_live_verified
+            ? "Luxor Linux Sandbox (Live)"
+            : (c.luxor_configured ? "Luxor Key Set (Pending Verified VM Run)" : "Local URL Probe (Luxor Pending)");
+        }
         const box = document.getElementById("health-box");
         box.textContent = "";
         const linqStatus = c.linq_inbound_verified

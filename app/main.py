@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,7 +40,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.12"
+APP_VERSION = "1.2.13"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -371,6 +372,20 @@ def create_app(
         except RuntimeError:
             return {"scheduled": False, "reason": "no_running_loop"}
 
+    def _schedule_claim_reconcile(wh_id: str, token: str) -> None:
+        async def _reconcile() -> None:
+            try:
+                await asyncio.to_thread(store.clear_delivery_claim, wh_id, lease_token=token)
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        try:
+            task = asyncio.create_task(_reconcile())
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+        except RuntimeError:
+            pass
+
     @app.post("/webhooks/linq")
     async def linq_webhook(request: Request) -> JSONResponse:
         e2e_deadline = time.monotonic() + webhook_deadline_seconds
@@ -409,20 +424,28 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
         claim_cancel = threading.Event()
+        claim_token = uuid.uuid4().hex
         try:
             claim_state, prior, lease_token = await _bounded(
                 asyncio.to_thread(
                     store.claim_delivery,
                     webhook_id,
                     lease_sec=30.0,
+                    lease_token=claim_token,
                     cancel_event=claim_cancel,
                 )
             )
         except (asyncio.TimeoutError, sqlite3.OperationalError):
             claim_cancel.set()
+            _schedule_claim_reconcile(webhook_id, claim_token)
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded claiming delivery")
+        except asyncio.CancelledError:
+            claim_cancel.set()
+            _schedule_claim_reconcile(webhook_id, claim_token)
+            raise
 
         if claim_state == "cancelled":
+            _schedule_claim_reconcile(webhook_id, claim_token)
             raise HTTPException(status_code=503, detail="Webhook delivery claim cancelled")
         if claim_state == "terminal":
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})

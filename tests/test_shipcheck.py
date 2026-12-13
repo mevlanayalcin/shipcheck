@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.12"
+    assert r_health.json()["version"] == "1.2.13"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -841,6 +841,7 @@ def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path, monkeypatch):
 
 
 def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path):
+    import re
     app = create_app(
         _make_settings(tmp_path, luxor_api_key="", linq_inbound_verified=False, linq_line_mode="shared"),
         probe_override=_fake_probe,
@@ -850,6 +851,7 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     home = client.get("/")
     assert home.status_code == 200
     body = home.text
+    visible_body = re.sub(r"<script\b[^>]*>.*?</script>", "", body, flags=re.S)
     forbidden_unconfigured = [
         "Luxor Linux VM",
         "Real Linux sandbox",
@@ -863,14 +865,14 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
         "via iMessage webhook with zero login wall",
     ]
     for forbidden in forbidden_unconfigured:
-        assert forbidden not in body, f"Found unverified claim in UI: {forbidden}"
-    assert "Paste any URL." in body
-    assert "Probe Execution Receipt" in body
-    assert "probe_duration_ms:" in body
+        assert forbidden not in visible_body, f"Found unverified claim in UI: {forbidden}"
+    assert "Paste any URL." in visible_body
+    assert "Probe Execution Receipt" in visible_body
+    assert ">probe_duration_ms</span>:" in visible_body
     assert "Executing live URL probe" in body
-    assert "Audit Commands (Web Tester" in body
-    assert "shared line" in body.lower()
-    assert "Preview iMessage SMS Draft" in body
+    assert "Audit Commands (Web Tester" in visible_body
+    assert "shared line" in visible_body.lower()
+    assert "Preview iMessage SMS Draft" in visible_body
 
     og = client.get("/og.svg").text
     assert "Luxor Linux Sandbox" not in og
@@ -884,6 +886,8 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     assert health["components"]["linq_contact_allowlist_required"] is True
     assert health["components"]["luxor_live_verified"] is False
     assert 'c.luxor_configured ? "live VM"' not in body
+    assert 'titleEl.textContent = isLiveLuxor ? "Luxor Sandbox Receipt" : "Probe Execution Receipt"' in body
+    assert "loadHealth();" in body
 
     # Key configured BEFORE verified Luxor execution must NOT advertise live VM yet
     app_pending_luxor = create_app(
@@ -892,18 +896,20 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
     )
     pend_client = TestClient(app_pending_luxor)
     pend_home = pend_client.get("/").text
-    assert "Luxor Key Set (Pending Verified VM Run)" in pend_home
+    pend_visible = re.sub(r"<script\b[^>]*>.*?</script>", "", pend_home, flags=re.S)
+    assert "Luxor Key Set (Pending Verified VM Run)" in pend_visible
     assert 'c.luxor_configured ? "live VM"' not in pend_home
     assert "c.luxor_live_verified" in pend_home
     assert "key set, awaiting first verified VM run, local probe fallback active" in pend_home
-    assert "Luxor Sandbox Receipt" not in pend_home
+    assert "Luxor Sandbox Receipt" not in pend_visible
     assert "Luxor Linux Sandbox + Nebius AI." not in pend_client.get("/og.svg").text
     assert pend_client.get("/api/health").json()["components"]["luxor_configured"] is True
     assert pend_client.get("/api/health").json()["components"]["luxor_live_verified"] is False
 
     # Once live Luxor execution is verified, UI/OG/health promote Luxor Sandbox Receipt
     app_pending_luxor.state.luxor._live_verified = True
-    assert "Luxor Sandbox Receipt" in pend_client.get("/").text
+    verified_visible = re.sub(r"<script\b[^>]*>.*?</script>", "", pend_client.get("/").text, flags=re.S)
+    assert "Luxor Sandbox Receipt" in verified_visible
     assert "Luxor Linux Sandbox + Nebius AI." in pend_client.get("/og.svg").text
     assert pend_client.get("/api/health").json()["components"]["luxor_live_verified"] is True
     assert "Text START on iMessage" in pend_client.get("/").text
@@ -2162,17 +2168,135 @@ def test_sqlite_writer_contention_rolls_back_cancelled_claim_no_orphan(tmp_path)
 
 
 def test_child_subprocess_external_network_is_blocked_in_offline_suite():
+    import socket
     import subprocess
     import sys
 
-    proc = subprocess.run(
-        [sys.executable, "-c", "import socket; socket.getaddrinfo('nonlocal-blocked.org', 80)"],
-        capture_output=True,
-        text=True,
-        timeout=5,
+    # 1. Parent DNS blocked
+    with pytest.raises(AssertionError, match="Real DNS lookup blocked"):
+        socket.getaddrinfo("nonlocal-blocked.org", 80)
+
+    # 2. Parent direct non-loopback TCP connect & create_connection blocked
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        with pytest.raises(AssertionError, match="External TCP connect blocked"):
+            s.connect(("93.184.216.34", 80))
+    finally:
+        s.close()
+    with pytest.raises(AssertionError, match="External create_connection blocked"):
+        socket.create_connection(("93.184.216.34", 80), timeout=1.0)
+
+    # 3. Child process DNS & direct non-loopback IP TCP connect blocked
+    for snippet in (
+        "import socket; socket.getaddrinfo('nonlocal-blocked.org', 80)",
+        "import socket; s=socket.socket(); s.connect(('93.184.216.34', 80))",
+        "import socket; socket.create_connection(('93.184.216.34', 80), timeout=1)",
+    ):
+        proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, timeout=5)
+        assert proc.returncode != 0
+        assert "External network/DNS blocked" in proc.stderr
+
+    # 4. Grandchild process-tree via nested Popen also blocks direct IP connect
+    nested = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', \"import socket; socket.socket().connect(('93.184.216.34', 80))\"], "
+        "stderr=subprocess.PIPE, text=True); "
+        "_, err = p.communicate(timeout=5); "
+        "sys.stderr.write(err); sys.exit(p.returncode)"
     )
-    assert proc.returncode != 0
-    assert "External network/DNS blocked" in proc.stderr
+    proc_gc = subprocess.run([sys.executable, "-c", nested], capture_output=True, text=True, timeout=10)
+    assert proc_gc.returncode != 0
+    assert "External network/DNS blocked" in proc_gc.stderr
+
+
+def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monkeypatch):
+    import sys
+    import types
+    from app.luxor_runner import LuxorSandboxRunner
+
+    probe_ok = False
+
+    class _Res:
+        ok = True
+        exit_code = 0
+
+        @property
+        def stdout_text(self):
+            return json.dumps({
+                "ok": probe_ok,
+                "url": "https://example.com",
+                "final_url": "https://example.com/",
+                "error": None if probe_ok else "HTTP 502",
+                "score": 90 if probe_ok else 0,
+            })
+
+    class _Sb:
+        id = "sb_ok_gate_1"
+
+        def exec(self, *args, **kwargs):
+            return _Res()
+
+        def terminate(self):
+            pass
+
+    fake_mod = types.ModuleType("luxor_ai")
+    fake_mod.Sandbox = types.SimpleNamespace(create=lambda **kw: _Sb())
+    monkeypatch.setitem(sys.modules, "luxor_ai", fake_mod)
+    monkeypatch.setattr(
+        "app.luxor_runner._run_probe_locally",
+        lambda url, timeout_sec=8.0: ({"ok": True, "url": url, "final_url": url, "score": 80}, 10, 0),
+    )
+
+    cfg = _make_settings(tmp_path, luxor_api_key="lx_test_ok_gate")
+    runner = LuxorSandboxRunner(cfg)
+
+    # 1. Zero-exit probe returning ok=False must NOT promote luxor_live_verified
+    out1 = asyncio.run(runner.audit("https://example.com"))
+    assert out1["sandbox"]["provider"] == "luxor_sandbox"
+    assert out1["audit"]["ok"] is False
+    assert runner.luxor_live_verified is False
+
+    # 2. Succeeding audit (ok=True) promotes luxor_live_verified
+    probe_ok = True
+    out2 = asyncio.run(runner.audit("https://example.com"))
+    assert out2["sandbox"]["provider"] == "luxor_sandbox"
+    assert out2["audit"]["ok"] is True
+    assert runner.luxor_live_verified is True
+
+    # 3. Failure/fallback drops luxor_live_verified back to False
+    def _boom(**kw):
+        raise RuntimeError("vm died")
+
+    runner._sandbox = None
+    fake_mod.Sandbox = types.SimpleNamespace(create=_boom)
+    out3 = asyncio.run(runner.audit("https://example.com"))
+    assert out3["sandbox"]["provider"] == "local_fallback"
+    assert runner.luxor_live_verified is False
+
+
+def test_cancelled_claim_late_commit_reconciles_via_lease_token_without_touching_retry(tmp_path):
+    import threading
+    from app.store import Store
+
+    store = Store(str(tmp_path / "reconcile.db"))
+
+    # 1. Post-commit cancellation inside claim_delivery reconciles its own lease_token immediately
+    ev = threading.Event()
+    ev.set()
+    st, _, tok = store.claim_delivery("wh_rec_1", lease_token="tok_cancelled", cancel_event=ev)
+    assert st == "cancelled" and tok == ""
+    assert store.get_delivery("wh_rec_1") is None
+
+    # 2. If an orphaned row from stale token tok_old is superseded by retry tok_new,
+    #    late fenced reconciliation using tok_old MUST NOT delete tok_new
+    st_new, _, tok_new = store.claim_delivery("wh_rec_2", lease_token="tok_new")
+    assert st_new == "claimed" and tok_new == "tok_new"
+    assert store.clear_delivery_claim("wh_rec_2", lease_token="tok_old") is False
+    assert store.get_delivery("wh_rec_2")["lease_token"] == "tok_new"
+
+    # 3. Fenced reconciliation with matching orphaned token cleans up cleanly
+    assert store.clear_delivery_claim("wh_rec_2", lease_token="tok_new") is True
+    assert store.get_delivery("wh_rec_2") is None
 
 
 

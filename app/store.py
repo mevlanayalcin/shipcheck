@@ -185,20 +185,24 @@ class Store:
         *,
         lease_sec: float = 30.0,
         now: float | None = None,
+        lease_token: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[str, dict[str, Any] | None, str]:
         """Atomically claim or reclaim a webhook delivery lease inside SQLite."""
         if not webhook_id:
             return "terminal", None, ""
         now_ts = time.time() if now is None else float(now)
-        token = uuid.uuid4().hex
+        token = lease_token or uuid.uuid4().hex
         with self._lock:
             if cancel_event is not None and cancel_event.is_set():
                 return "cancelled", None, ""
-            with self._connect() as conn:
+            conn = sqlite3.connect(self.db_path, timeout=2.0, check_same_thread=False, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            committed = False
+            try:
                 conn.execute("BEGIN IMMEDIATE")
                 if cancel_event is not None and cancel_event.is_set():
-                    conn.rollback()
+                    conn.execute("ROLLBACK")
                     return "cancelled", None, ""
                 row = conn.execute(
                     "SELECT webhook_id, status, reply_text, intent, updated_at, lease_token FROM webhook_deliveries WHERE webhook_id = ?",
@@ -217,8 +221,10 @@ class Store:
                     else None
                 )
                 if prior and prior["status"] in TERMINAL_DELIVERY_STATUSES:
+                    conn.execute("ROLLBACK")
                     return "terminal", prior, ""
                 if prior and prior["status"] in {"in_flight", "pending_reply"} and (now_ts - prior["updated_at"]) < lease_sec:
+                    conn.execute("ROLLBACK")
                     return "in_flight", prior, ""
                 conn.execute(
                     """
@@ -248,9 +254,31 @@ class Store:
                     (now_ts - RETENTION_SECONDS,),
                 )
                 if cancel_event is not None and cancel_event.is_set():
-                    conn.rollback()
+                    conn.execute("ROLLBACK")
                     return "cancelled", None, ""
-                return "claimed", prior, token
+                conn.execute("COMMIT")
+                committed = True
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+            if committed and cancel_event is not None and cancel_event.is_set():
+                with self._connect() as rconn:
+                    rconn.execute("BEGIN IMMEDIATE")
+                    rcur = rconn.execute(
+                        "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ?",
+                        (webhook_id, token),
+                    )
+                    if rcur.rowcount == 1:
+                        rconn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+                return "cancelled", None, ""
+            return "claimed", prior, token
 
     def clear_delivery_claim(self, webhook_id: str, *, lease_token: str | None = None) -> bool:
         """Clear both webhook claim and delivery row on pre-reply crash (fenced by lease_token if provided)."""

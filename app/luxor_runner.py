@@ -605,7 +605,8 @@ class LuxorSandboxRunner:
                         elif ok and data_res is not None:
                             self._sandbox = out_sb
                             self._sandbox_id = out_id
-                            self._live_verified = True
+                            if data_res.get("ok") is True:
+                                self._live_verified = True
                         else:
                             late_sb = out_sb
                             self._live_verified = False
