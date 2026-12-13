@@ -87,8 +87,6 @@ def _install_kernel_egress_seccomp() -> None:
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
     pr_set_no_new_privs = 38
-    pr_set_seccomp = 22
-    seccomp_mode_filter = 2
     seccomp_set_mode_filter = 1
     seccomp_filter_flag_tsync = 1
 
@@ -98,10 +96,8 @@ def _install_kernel_egress_seccomp() -> None:
 
     rc = libc.syscall(sys_seccomp, seccomp_set_mode_filter, seccomp_filter_flag_tsync, ctypes.byref(fprog))
     if rc != 0:
-        rc = libc.prctl(pr_set_seccomp, seccomp_mode_filter, ctypes.byref(fprog), 0, 0)
-    if rc != 0:
         err = ctypes.get_errno()
-        raise RuntimeError(f"Failed installing kernel seccomp-bpf egress filter: errno={err} ({os.strerror(err)})")
+        raise RuntimeError(f"Failed installing thread-wide kernel seccomp-bpf TSYNC filter: errno={err} ({os.strerror(err)})")
 
     _SECCOMP_INSTALLED = True
 

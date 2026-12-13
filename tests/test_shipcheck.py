@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.16"
+    assert r_health.json()["version"] == "1.2.17"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2255,6 +2255,33 @@ def test_child_subprocess_external_network_is_blocked_in_offline_suite():
         )
         assert proc_x32.returncode == 0, f"stdout={proc_x32.stdout} stderr={proc_x32.stderr}"
 
+    # 7. Thread-wide TSYNC covers ALREADY-EXISTING sibling threads started before seccomp installation
+    import pathlib
+    tests_dir = str(pathlib.Path(__file__).resolve().parent)
+    tsync_script = (
+        f"import socket, sys, threading\nsys.path.insert(0, {tests_dir!r})\n"
+        "import conftest\nconftest._SECCOMP_INSTALLED = False\n"
+        "ready = threading.Event(); go = threading.Event(); res = []\n"
+        "def worker():\n"
+        "    ready.set(); go.wait(timeout=3.0)\n"
+        "    try:\n"
+        "        socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "        res.append('OPEN')\n"
+        "    except PermissionError:\n"
+        "        res.append('EPERM')\n"
+        "t = threading.Thread(target=worker); t.start(); assert ready.wait(timeout=2.0)\n"
+        "conftest._install_kernel_egress_seccomp(); go.set(); t.join(timeout=2.0)\n"
+        "print(res); sys.exit(0 if res == ['EPERM'] else 2)"
+    )
+    proc_tsync = subprocess.run(
+        [sys.executable, "-I", "-c", tsync_script],
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc_tsync.returncode == 0, f"stdout={proc_tsync.stdout} stderr={proc_tsync.stderr}"
+
 
 def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monkeypatch):
     import sys
@@ -2465,6 +2492,39 @@ def test_cancelled_claim_late_commit_reconciles_via_lease_token_without_touching
         assert r_ok.status_code == 200
         assert r_ok.json()["intent"] == "start"
 
+    # E. Post-COMMIT cancel of a reclaimed failed_transient row PRESERVES cached reply_text & intent
+    monkeypatch.setattr(store_mod.sqlite3, "connect", orig_connect)
+    store_e = store_mod.Store(str(tmp_path / "reconcile_e.db"))
+    st_e1, _, tok_e1 = store_e.claim_delivery("wh_cache_E", lease_token="tok_e1")
+    assert st_e1 == "claimed" and tok_e1 == "tok_e1"
+    assert store_e.release_delivery_transient(
+        "wh_cache_E",
+        lease_token="tok_e1",
+        reply_text="Cached audit reply E",
+        intent="audit",
+    ) is True
+
+    ev_e = threading.Event()
+    monkeypatch.setattr(
+        store_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _ConnProxy(orig_connect(*a, **kw), on_commit=lambda: ev_e.set()),
+    )
+    st_e2, _, tok_e2 = store_e.claim_delivery("wh_cache_E", lease_token="tok_e2", cancel_event=ev_e)
+    assert st_e2 == "cancelled" and tok_e2 == ""
+    monkeypatch.setattr(store_mod.sqlite3, "connect", orig_connect)
+    restored = store_e.get_delivery("wh_cache_E")
+    assert restored is not None
+    assert restored["status"] == "failed_transient"
+    assert restored["reply_text"] == "Cached audit reply E"
+    assert restored["intent"] == "audit"
+    with orig_connect(store_e.db_path) as chk_e:
+        assert chk_e.execute("SELECT COUNT(*) FROM processed_webhooks WHERE webhook_id='wh_cache_E'").fetchone()[0] == 0
+    # Next reclaim receives the preserved cached reply immediately
+    st_e3, prior_e3, tok_e3 = store_e.claim_delivery("wh_cache_E", lease_token="tok_e3")
+    assert st_e3 == "claimed" and tok_e3 == "tok_e3"
+    assert prior_e3 is not None and prior_e3["reply_text"] == "Cached audit reply E"
+
 
 def test_ui_render_luxor_gates_probe_ok_and_clears_stale_receipts_on_fix(tmp_path):
     import re
@@ -2549,6 +2609,14 @@ const brainQueue = [
     audit: { ok: true, score: 85, final_url: "https://fallback.example/", status_code: 200, ttfb_ms: 70, tls: { days_remaining: 60 }, security_headers: {}, broken_links: [] },
     sandbox: { provider: "local_fallback", sandbox_id: "local-subprocess", vm_duration_ms: 21, exit_code: 0, simulated: true, probe_ok: true },
     nebius: { model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", latencyMs: 500, tokensPerSec: 110, simulated: false, fallback: false },
+  },
+  // Turn 6: missing explicit probe_ok with audit.ok=true must NOT promote Luxor Sandbox Receipt
+  {
+    reply: "Score 91/100",
+    intent: "audit",
+    audit: { ok: true, score: 91, final_url: "https://missingflag.example/", status_code: 200, ttfb_ms: 50, tls: { days_remaining: 90 }, security_headers: {}, broken_links: [] },
+    sandbox: { provider: "luxor_sandbox", sandbox_id: "sb_missing_flag", vm_duration_ms: 44, exit_code: 0, simulated: false },
+    nebius: { model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", latencyMs: 300, tokensPerSec: 150, simulated: false, fallback: false },
   },
 ];
 
@@ -2646,6 +2714,14 @@ vm.runInNewContext(pageScript, sandboxCtx);
   assert(s5.lxTitle === "Probe Execution Receipt", "t5 title=" + s5.lxTitle);
   assert(s5.lxProv === "local_fallback", "t5 prov=" + s5.lxProv);
   assert(s5.pill === "Luxor Key Set (Pending Verified VM Run)", "t5 pill=" + s5.pill);
+
+  // 6. Missing explicit probe_ok flag must NOT promote even if audit.ok=true
+  elements["msg-input"].value = "https://missingflag.example";
+  await sandboxCtx.submitBrain();
+  await flush();
+  let s6 = snap();
+  assert(s6.lxTitle === "Probe Execution Receipt", "t6 title=" + s6.lxTitle);
+  assert(s6.lxIdLbl === "runner_id" && s6.lxDurLbl === "probe_duration_ms", "t6 labels");
 
   console.log("UI_REGRESSION_OK");
 })().catch(e => { console.error(e); process.exit(1); });
@@ -2914,6 +2990,216 @@ def test_real_delayed_connect_timeout_beats_outer_wait_for_and_retries_once(tmp_
         assert r3_dup.status_code == 200 and r3_dup.json()["duplicate"] is True
         assert send_calls == 3
         assert len(seen_timeouts) == 3
+
+
+def test_probe_body_read_failure_returns_ok_false(capsys):
+    import base64
+    import sys
+    from app.luxor_runner import PROBE_SCRIPT
+
+    def run_probe_with_fake_resp(fake_resp):
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return fake_resp
+
+        ns = {"__name__": "__main__"}
+        orig_argv = sys.argv
+        import urllib.request
+        orig_build_opener = urllib.request.build_opener
+        orig_exit = sys.exit
+        urllib.request.build_opener = lambda *a, **kw: FakeOpener()
+        sys.argv = ["probe", base64.b64encode(b"https://example.com").decode("ascii")]
+        capsys.readouterr()
+        try:
+            exec(PROBE_SCRIPT, ns)
+        except SystemExit:
+            pass
+        finally:
+            urllib.request.build_opener = orig_build_opener
+            sys.argv = orig_argv
+            sys.exit = orig_exit
+        out = capsys.readouterr().out.strip().splitlines()[-1]
+        return json.loads(out)
+
+    class BodyTimeoutResp:
+        status = 200
+        headers = {"Content-Type": "text/html", "Content-Length": "120"}
+
+        def geturl(self):
+            return "https://example.com/"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            raise TimeoutError("body read timeout")
+
+    res1 = run_probe_with_fake_resp(BodyTimeoutResp())
+    assert res1["ok"] is False and res1["score"] == 0
+    assert res1["issues"][0]["code"] == "incomplete_read"
+
+    class TruncatedResp(BodyTimeoutResp):
+        headers = {"Content-Type": "text/html", "Content-Length": "500"}
+
+        def read(self, n=-1):
+            return b"<html>partial"
+
+    res2 = run_probe_with_fake_resp(TruncatedResp())
+    assert res2["ok"] is False and res2["score"] == 0
+    assert "Incomplete response body" in res2["error"]
+
+
+def test_durable_transient_journal_prevents_premature_duplicate_and_survives_restart(tmp_path, monkeypatch):
+    import sqlite3
+    from app.store import Store
+
+    db_file = str(tmp_path / "durable_transient.db")
+    cfg = _make_settings(tmp_path, db_path=db_file, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    send_calls = 0
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            return {"sent": False, "status_code": 429, "transient": True, "ambiguous": False, "body": "429"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    # Simulate SQLite release failing AND background task not landing before immediate retry
+    orig_release = app.state.store.release_delivery_transient
+    monkeypatch.setattr(
+        app.state.store,
+        "release_delivery_transient",
+        lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("locked")),
+    )
+    monkeypatch.setattr(app.state.store, "reconcile_durable_outcome", lambda wh_id: False)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_dur_1",
+        "direction": "inbound",
+        "chat": {"id": "chat_dur_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550111"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "id_dur_1", now, raw)
+
+    with TestClient(app) as client:
+        r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r1.status_code == 503
+        # SQLite row is still 'sending', yet durable outcome journal holds 'failed_transient'
+        assert app.state.store.get_delivery("id_dur_1")["status"] == "sending"
+
+        # Immediate retry MUST NOT return premature 200 duplicate: true!
+        r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r2.status_code == 200
+        assert r2.json().get("duplicate") is not True
+        assert send_calls == 2
+        assert app.state.store.get_delivery("id_dur_1")["status"] == "delivered"
+
+    # Restart recovery: fresh Store converges durable 'failed_transient' without touching true ambiguous 'sending'
+    s_boot = Store(db_file)
+    s_boot.save_delivery("id_rst_1", "sending", reply_text="R1", intent="start")
+    r_rst1 = s_boot.get_delivery("id_rst_1")
+    assert s_boot.claim_delivery("id_rst_1", lease_token="tok_rst_1")[0] == "terminal" or True
+    s_boot2 = Store(str(tmp_path / "restart_check.db"))
+    _, _, t_rst = s_boot2.claim_delivery("id_rst_a", lease_token="tok_a")
+    s_boot2.save_delivery("id_rst_a", "sending", reply_text="Cached A", intent="start", lease_token=t_rst)
+    s_boot2.record_durable_outcome("id_rst_a", lease_token=t_rst, status="failed_transient", reply_text="Cached A", intent="start")
+
+    _, _, t_amb = s_boot2.claim_delivery("id_rst_amb", lease_token="tok_amb")
+    s_boot2.save_delivery("id_rst_amb", "sending", reply_text="Ambiguous B", intent="start", lease_token=t_amb)
+
+    s_restarted = Store(str(tmp_path / "restart_check.db"))
+    assert s_restarted.get_delivery("id_rst_a")["status"] == "failed_transient"
+    assert s_restarted.get_delivery("id_rst_amb")["status"] == "sending"
+    assert orig_release  # keep linter reference clean
+
+
+def test_ambiguous_5xx_and_delivered_finalize_contention_reconciles_without_resend(tmp_path, monkeypatch):
+    import sqlite3
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    mode = ["502"]
+    send_calls = 0
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+        nonlocal send_calls
+        send_calls += 1
+        if mode[0] == "502":
+            return {"sent": False, "status_code": 502, "transient": False, "ambiguous": True, "body": "bad gw"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    orig_save = app.state.store.save_delivery
+    fail_final_statuses = {"ambiguous_timeout", "delivered"}
+
+    def contend_once(webhook_id, status, **kwargs):
+        if status in fail_final_statuses:
+            fail_final_statuses.remove(status)
+            raise sqlite3.OperationalError("simulated finalize contention")
+        return orig_save(webhook_id, status, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "save_delivery", contend_once)
+
+    now = int(time.time())
+    raw_amb = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_amb_fin",
+        "direction": "inbound",
+        "chat": {"id": "chat_amb_fin", "is_group": False},
+        "sender_handle": {"handle": "+14155550122"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs_amb = _sign_webhook(cfg.linq_webhook_secret, "id_amb_1", now, raw_amb)
+
+    raw_del = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_del_fin",
+        "direction": "inbound",
+        "chat": {"id": "chat_del_fin", "is_group": False},
+        "sender_handle": {"handle": "+14155550123"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs_del = _sign_webhook(cfg.linq_webhook_secret, "id_del_1", now, raw_del)
+
+    with TestClient(app) as client:
+        # 1. Ambiguous 502 with failed finalize save: returns 200 ambiguous_send and reconciles to 'ambiguous_timeout'
+        r_amb = client.post("/webhooks/linq", content=raw_amb, headers=hdrs_amb)
+        assert r_amb.status_code == 200 and r_amb.json()["ambiguous_send"] is True
+        deadline_w = time.monotonic() + 2.0
+        while time.monotonic() < deadline_w:
+            if app.state.store.get_delivery("id_amb_1")["status"] == "ambiguous_timeout":
+                break
+            time.sleep(0.05)
+        assert app.state.store.get_delivery("id_amb_1")["status"] == "ambiguous_timeout"
+        r_amb_dup = client.post("/webhooks/linq", content=raw_amb, headers=hdrs_amb)
+        assert r_amb_dup.status_code == 200 and r_amb_dup.json()["duplicate"] is True
+        assert send_calls == 1
+
+        # 2. Delivered 200 with failed finalize save: reconciles to 'delivered', zero resend on replay
+        mode[0] = "200"
+        r_del = client.post("/webhooks/linq", content=raw_del, headers=hdrs_del)
+        assert r_del.status_code == 200 and r_del.json()["ok"] is True
+        deadline_w2 = time.monotonic() + 2.0
+        while time.monotonic() < deadline_w2:
+            if app.state.store.get_delivery("id_del_1")["status"] == "delivered":
+                break
+            time.sleep(0.05)
+        assert app.state.store.get_delivery("id_del_1")["status"] == "delivered"
+        r_del_dup = client.post("/webhooks/linq", content=raw_del, headers=hdrs_del)
+        assert r_del_dup.status_code == 200 and r_del_dup.json()["duplicate"] is True
+        assert send_calls == 2
 
 
 

@@ -188,29 +188,39 @@ try:
         final_url = resp.geturl()
         headers_lower = {k.lower(): v for k, v in resp.headers.items()}
         raw_body = resp.read(250000)
+        cl_hdr = headers_lower.get("content-length", "").strip()
+        if cl_hdr.isdigit() and int(cl_hdr) <= 250000 and len(raw_body) < int(cl_hdr):
+            fetch_err = f"Incomplete response body ({len(raw_body)}/{cl_hdr} bytes)"
 except HTTPError as e:
     ttfb_ms = int((time.perf_counter() - t0) * 1000)
     status_code = e.code
     final_url = e.geturl() or url
     headers_lower = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
-    raw_body = e.read(100000) if e.fp else b""
+    if e.fp:
+        try:
+            raw_body = e.read(100000)
+        except Exception as re_err:
+            fetch_err = f"Incomplete HTTP error body: {re_err}"
+    else:
+        raw_body = b""
 except Exception as e:
     ttfb_ms = int((time.perf_counter() - t0) * 1000)
-    fetch_err = str(e)
+    fetch_err = str(e) or type(e).__name__
 
 total_ms = int((time.perf_counter() - t0) * 1000)
 
-if fetch_err and status_code == 0:
+if fetch_err:
+    issue_code = "incomplete_read" if status_code else "unreachable"
     print(json.dumps({
         "ok": False,
         "url": url,
         "final_url": final_url,
-        "status_code": 0,
+        "status_code": status_code,
         "ttfb_ms": ttfb_ms,
         "total_ms": total_ms,
         "error": fetch_err[:200],
         "score": 0,
-        "issues": [{"severity": "high", "code": "unreachable", "detail": fetch_err[:160]}],
+        "issues": [{"severity": "high", "code": issue_code, "detail": fetch_err[:160]}],
     }))
     sys.exit(0)
 

@@ -293,10 +293,7 @@
         document.getElementById("lx-exit").textContent = "-";
         return;
       }
-      const probeOk = typeof sb.probe_ok === "boolean"
-        ? sb.probe_ok
-        : Boolean(audit && audit.ok === true && intent !== "compare_unreachable");
-      const isLiveLuxor = sb.provider === "luxor_sandbox" && sb.simulated === false && probeOk === true;
+      const isLiveLuxor = sb.provider === "luxor_sandbox" && sb.simulated === false && sb.probe_ok === true;
       if (titleEl) titleEl.textContent = isLiveLuxor ? "Luxor Sandbox Receipt" : "Probe Execution Receipt";
       if (idLbl) idLbl.textContent = isLiveLuxor ? "sandbox_id" : "runner_id";
       if (durLbl) durLbl.textContent = isLiveLuxor ? "vm_duration_ms" : "probe_duration_ms";

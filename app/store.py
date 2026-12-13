@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .redact import redact_pii
@@ -31,7 +34,9 @@ class Store:
     def __init__(self, db_path: str = "./shipcheck.db") -> None:
         self.db_path = db_path
         self._lock = threading.Lock()
+        self._outcomes_dir: Path | None = Path(f"{db_path}.outcomes") if db_path != ":memory:" else None
         self._init_schema()
+        self.reconcile_all_durable_outcomes()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=2.0, check_same_thread=False)
@@ -179,6 +184,157 @@ class Store:
             )
             return updated
 
+    def _outcome_path(self, webhook_id: str) -> Path | None:
+        if self._outcomes_dir is None or not webhook_id:
+            return None
+        digest = hashlib.sha256(webhook_id.encode("utf-8")).hexdigest()
+        return self._outcomes_dir / f"{digest}.json"
+
+    def record_durable_outcome(
+        self,
+        webhook_id: str,
+        *,
+        lease_token: str,
+        status: str,
+        reply_text: str | None = None,
+        intent: str | None = None,
+    ) -> None:
+        """Persist lock-free atomic outcome journal entry before SQLite finalize."""
+        path = self._outcome_path(webhook_id)
+        if path is None or not lease_token:
+            return
+        self._outcomes_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "webhook_id": webhook_id,
+                "lease_token": lease_token,
+                "status": status,
+                "reply_text": reply_text,
+                "intent": intent,
+                "recorded_at": time.time(),
+            }
+        )
+        tmp = self._outcomes_dir / f".{path.stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
+    def _read_durable_outcome(self, webhook_id: str) -> dict[str, Any] | None:
+        path = self._outcome_path(webhook_id)
+        if path is None or not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("webhook_id") == webhook_id:
+                return data
+        except Exception:
+            return None
+        return None
+
+    def clear_durable_outcome(self, webhook_id: str, *, lease_token: str | None = None) -> None:
+        """Remove durable outcome journal entry (fenced by lease_token if provided)."""
+        path = self._outcome_path(webhook_id)
+        if path is None or not path.exists():
+            return
+        if lease_token is not None:
+            cur = self._read_durable_outcome(webhook_id)
+            if cur is not None and cur.get("lease_token") != lease_token:
+                return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def reconcile_durable_outcome(self, webhook_id: str) -> bool:
+        """Reconcile a pending durable outcome journal entry into SQLite under lease fencing."""
+        rec = self._read_durable_outcome(webhook_id)
+        if rec is None:
+            return False
+        token = str(rec.get("lease_token") or "")
+        target_status = str(rec.get("status") or "")
+        reply_val = rec.get("reply_text")
+        intent_val = rec.get("intent")
+        if not token or target_status not in {"failed_transient", "ambiguous_timeout", "failed_permanent", "delivered"}:
+            self.clear_durable_outcome(webhook_id, lease_token=token or None)
+            return False
+        now_ts = time.time()
+        allowed_from = (
+            ("in_flight", "pending_reply", "sending", "failed_transient")
+            if target_status == "failed_transient"
+            else ("in_flight", "pending_reply", "sending")
+        )
+        placeholders = ",".join("?" for _ in allowed_from)
+        changed = False
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, lease_token FROM webhook_deliveries WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()
+            if not row or row["lease_token"] != token or row["status"] not in allowed_from:
+                conn.rollback()
+                self.clear_durable_outcome(webhook_id, lease_token=token)
+                return False
+            cur = conn.execute(
+                f"""
+                UPDATE webhook_deliveries
+                SET status = ?,
+                    reply_text = COALESCE(?, reply_text),
+                    intent = COALESCE(?, intent),
+                    updated_at = ?
+                WHERE webhook_id = ?
+                  AND lease_token = ?
+                  AND status IN ({placeholders})
+                """,
+                (target_status, reply_val, intent_val, now_ts, webhook_id, token, *allowed_from),
+            )
+            if cur.rowcount == 1:
+                if target_status == "failed_transient":
+                    conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+                changed = True
+        self.clear_durable_outcome(webhook_id, lease_token=token)
+        return changed
+
+    def reconcile_all_durable_outcomes(self) -> int:
+        """Recover all pending durable outcome journal entries (e.g. after process restart)."""
+        if self._outcomes_dir is None or not self._outcomes_dir.exists():
+            return 0
+        count = 0
+        for p in sorted(self._outcomes_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                wh_id = str(data.get("webhook_id") or "")
+                if wh_id and self.reconcile_durable_outcome(wh_id):
+                    count += 1
+            except Exception:
+                continue
+        return count
+
+    @staticmethod
+    def _rollback_inflight_claim(conn: sqlite3.Connection, webhook_id: str, lease_token: str) -> bool:
+        """Restore cached failed_transient row or delete empty claim on cancelled acquisition."""
+        up_cur = conn.execute(
+            """
+            UPDATE webhook_deliveries
+            SET status = 'failed_transient'
+            WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight' AND reply_text IS NOT NULL
+            """,
+            (webhook_id, lease_token),
+        )
+        if up_cur.rowcount == 1:
+            conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+            return True
+        del_cur = conn.execute(
+            "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight' AND reply_text IS NULL",
+            (webhook_id, lease_token),
+        )
+        if del_cur.rowcount == 1:
+            conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+            return True
+        return False
+
     def claim_delivery(
         self,
         webhook_id: str,
@@ -193,6 +349,7 @@ class Store:
             return "terminal", None, ""
         now_ts = time.time() if now is None else float(now)
         token = lease_token or uuid.uuid4().hex
+        reconciled_outcome_token: str | None = None
         with self._lock:
             if cancel_event is not None and cancel_event.is_set():
                 return "cancelled", None, ""
@@ -220,6 +377,44 @@ class Store:
                     if row
                     else None
                 )
+                durable_rec = self._read_durable_outcome(webhook_id)
+                seeded_reply: str | None = None
+                seeded_intent: str | None = None
+                if prior and durable_rec and durable_rec.get("lease_token") == prior["lease_token"]:
+                    d_status = str(durable_rec.get("status") or "")
+                    if d_status == "failed_transient" and prior["status"] in {"in_flight", "pending_reply", "sending", "failed_transient"}:
+                        prior["status"] = "failed_transient"
+                        if prior["reply_text"] is None and durable_rec.get("reply_text") is not None:
+                            prior["reply_text"] = durable_rec.get("reply_text")
+                            seeded_reply = prior["reply_text"]
+                        if prior["intent"] is None and durable_rec.get("intent") is not None:
+                            prior["intent"] = durable_rec.get("intent")
+                            seeded_intent = prior["intent"]
+                        reconciled_outcome_token = prior["lease_token"]
+                    elif d_status in {"ambiguous_timeout", "failed_permanent", "delivered"} and prior["status"] in {"in_flight", "pending_reply", "sending"}:
+                        conn.execute(
+                            """
+                            UPDATE webhook_deliveries
+                            SET status = ?,
+                                reply_text = COALESCE(?, reply_text),
+                                intent = COALESCE(?, intent),
+                                updated_at = ?
+                            WHERE webhook_id = ? AND lease_token = ? AND status IN ('in_flight', 'pending_reply', 'sending')
+                            """,
+                            (
+                                d_status,
+                                durable_rec.get("reply_text"),
+                                durable_rec.get("intent"),
+                                now_ts,
+                                webhook_id,
+                                prior["lease_token"],
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                        prior["status"] = d_status
+                        self.clear_durable_outcome(webhook_id, lease_token=prior["lease_token"])
+                        return "terminal", prior, ""
+
                 if prior and prior["status"] in TERMINAL_DELIVERY_STATUSES:
                     conn.execute("ROLLBACK")
                     return "terminal", prior, ""
@@ -229,13 +424,15 @@ class Store:
                 conn.execute(
                     """
                     INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at, lease_token)
-                    VALUES (?, 'in_flight', NULL, NULL, ?, ?)
+                    VALUES (?, 'in_flight', ?, ?, ?, ?)
                     ON CONFLICT(webhook_id) DO UPDATE SET
                         status = 'in_flight',
+                        reply_text = COALESCE(webhook_deliveries.reply_text, excluded.reply_text),
+                        intent = COALESCE(webhook_deliveries.intent, excluded.intent),
                         updated_at = excluded.updated_at,
                         lease_token = excluded.lease_token
                     """,
-                    (webhook_id, now_ts, token),
+                    (webhook_id, seeded_reply, seeded_intent, now_ts, token),
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
@@ -268,33 +465,25 @@ class Store:
             finally:
                 conn.close()
 
+            if reconciled_outcome_token is not None:
+                self.clear_durable_outcome(webhook_id, lease_token=reconciled_outcome_token)
+
             if committed and cancel_event is not None and cancel_event.is_set():
                 with self._connect() as rconn:
                     rconn.execute("BEGIN IMMEDIATE")
-                    rcur = rconn.execute(
-                        "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight'",
-                        (webhook_id, token),
-                    )
-                    if rcur.rowcount == 1:
-                        rconn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+                    self._rollback_inflight_claim(rconn, webhook_id, token)
                 return "cancelled", None, ""
             return "claimed", prior, token
 
     def clear_delivery_claim(self, webhook_id: str, *, lease_token: str | None = None) -> bool:
-        """Clear both webhook claim and delivery row on pre-reply crash (fenced by lease_token if provided)."""
+        """Restore cached reply or clear empty claim on pre-reply crash (fenced by lease_token if provided)."""
         if not webhook_id:
             return False
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if lease_token is not None:
-                cur = conn.execute(
-                    "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight'",
-                    (webhook_id, lease_token),
-                )
-                if cur.rowcount != 1:
-                    return False
-            else:
-                conn.execute("DELETE FROM webhook_deliveries WHERE webhook_id = ?", (webhook_id,))
+                return self._rollback_inflight_claim(conn, webhook_id, lease_token)
+            conn.execute("DELETE FROM webhook_deliveries WHERE webhook_id = ?", (webhook_id,))
             conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
             return True
 
