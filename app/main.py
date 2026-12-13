@@ -20,7 +20,7 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 import re
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .brain import ShipCheckBrain
@@ -42,7 +42,7 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.23"
+APP_VERSION = "1.2.24"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -304,6 +304,17 @@ def create_app(
   <text x="136" y="490" fill="#ffffff" font-family="system-ui,sans-serif" font-size="24" font-weight="700">{cta}</text>
 </svg>"""
         return Response(content=svg, media_type="image/svg+xml")
+
+    @app.api_route("/demo.mp4", methods=["GET", "HEAD"])
+    async def demo_video() -> FileResponse:
+        video_path = STATIC_DIR / "demo.mp4"
+        if not video_path.is_file():
+            raise HTTPException(status_code=404, detail="Demo video not built")
+        return FileResponse(
+            video_path,
+            media_type="video/mp4",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @app.get("/api/health")
     async def health() -> JSONResponse:

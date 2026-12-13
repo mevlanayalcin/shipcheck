@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.23"
+    assert r_health.json()["version"] == "1.2.24"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -3770,6 +3770,40 @@ vm.runInContext(pageScript, vmCtx);
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "IFRAME_STORAGE_BLOCKED_OK" in proc.stdout
+
+
+def test_bare_compare_returns_usage_hint(tmp_path: Path, monkeypatch) -> None:
+    app = _make_test_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        r_before = client.post("/api/brain", json={"session_id": "sess_cmp_hint_0001", "message": "COMPARE"})
+        assert r_before.status_code == 200
+        jb = r_before.json()
+        assert jb["intent"] == "compare_usage"
+        assert "COMPARE <url2>" in jb["reply"]
+
+        r_audit = client.post("/api/brain", json={"session_id": "sess_cmp_hint_0001", "message": "https://example.com"})
+        assert r_audit.status_code == 200
+
+        r_after = client.post("/api/brain", json={"session_id": "sess_cmp_hint_0001", "message": "COMPARE"})
+        assert r_after.status_code == 200
+        ja = r_after.json()
+        assert ja["intent"] == "compare_usage"
+        assert "COMPARE <url2>" in ja["reply"]
+        assert "https://example.com" in ja["reply"]
+
+
+def test_demo_mp4_served_with_video_content_type(tmp_path: Path, monkeypatch) -> None:
+    app = _make_test_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        r_get = client.get("/demo.mp4")
+        assert r_get.status_code == 200
+        assert r_get.headers["content-type"].startswith("video/mp4")
+        assert len(r_get.content) > 100_000
+        assert b"ftyp" in r_get.content[:32]
+        r_head = client.head("/demo.mp4")
+        assert r_head.status_code == 200
+        assert r_head.headers["content-type"].startswith("video/mp4")
+
 
 
 

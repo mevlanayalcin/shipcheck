@@ -213,6 +213,16 @@ class ShipCheckBrain:
         if upper in {"HEADERS", "SSL", "TLS", "LINKS"}:
             return await self._handle_detail(chat_id=chat_id, raw=raw, cmd=upper, last_audit=last_audit)
 
+        if upper == "COMPARE":
+            if last_audit and last_audit.get("ok"):
+                hint = (
+                    f"Usage: COMPARE <url2> (e.g. COMPARE stripe.com) "
+                    f"to benchmark against {last_audit.get('final_url')}."
+                )
+            else:
+                hint = "Send a URL to audit first (e.g. merryshipmas.com), then reply COMPARE <url2>."
+            return {"reply": hint, "audit": None, "sandbox": None, "nebius": None, "intent": "compare_usage"}
+
         if upper.startswith("COMPARE "):
             target = raw[8:].strip()
             return await self._handle_compare(chat_id=chat_id, raw=raw, target=target, last_audit=last_audit, deadline=deadline)
@@ -299,7 +309,8 @@ class ShipCheckBrain:
                 "You are ShipCheck, a sharp iMessage website & app auditor. "
                 "Reply in 3 concise plain-text lines (no markdown headers or asterisks, under 420 chars total): "
                 "Line 1: Score X/100 + status + TTFB + TLS status. "
-                "Line 2: Top 2-3 highest-impact issues with concrete numbers. "
+                "Line 2: Top 2-3 highest-impact issues strictly from the audit 'issues' list "
+                "(do not invent TLS expiry warnings when days_remaining >= 14). "
                 "Line 3: 'Reply FIX for exact patches or COMPARE <url2>.'"
             ),
             user_prompt=f"Site audit telemetry:\n{json.dumps(compact_facts)}",

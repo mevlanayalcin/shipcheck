@@ -1,5 +1,13 @@
 # ShipCheck — Ship Log
 
+## v1.2.24 (2026-12-13 — 36s Real iPhone Demo Video, Bare COMPARE Usage Hint & Prompt Tightening)
+- **36s Real iPhone + Web Companion Demo Video (`/demo.mp4`):**
+  - Built `static/demo.mp4` (`1280x720`, `H.264`, `yuv420p`, `+faststart`, `36.07s`) from the 4 real physical iPhone iMessage screenshots + live Web Companion capture, served via `GET`/`HEAD /demo.mp4` (`video/mp4`) and embedded in `static/index.html`.
+- **Audit UX & Prompt Accuracy (`app/brain.py`, `app/main.py`):**
+  - Bare `COMPARE` now returns `intent: "compare_usage"` with a concrete usage hint instead of falling through to `unknown`.
+  - Tightened `_handle_audit` Nebius `system_prompt` so Line 2 stays strictly within `audit['issues']` without spurious TLS renewal warnings when `days_remaining >= 14`.
+  - Clarified timing/dependency wording across `README.md`, `PLAN.md`, and `SHIP-LOG.md` (`luxor-ai>=1.12.0` requirement, `1.12.0` verified on prod; brain `elapsed_ms` vs webhook `2xx` accept; web-verified `COMPARE <url2>`; `real_users=2` = 1 synthetic `probe_verify` + 1 operator iPhone test, 0 external `linq` users), bumped `APP_VERSION = "1.2.24"`, and expanded offline tests to **73 passed**.
+
 ## v1.2.23 (2026-12-13 — Live Physical iPhone iMessage + Luxor VM + Nebius Verification)
 - **Physical iPhone iMessage End-to-End Verified (`linq_inbound_verified=true`):**
   - Completed full live physical iPhone (`+90•••3640`) ↔ `+12055030508` iMessage round-trip over Linq Partner API v3 webhook `331eaf69-e17b-4343-8905-efd97a04abdc`:
@@ -42,4 +50,4 @@
 
 ## Current Portal & Operator Status
 - **Merry Shipmas Submission:** `SHIPCHECK-C20595-R1` (`Submitted for judging`, `2/2 given` via MondoTool & FitPlan AI, `2/2 received` via `@ifan` & `@guoxinbo`, `1/1 linked version`).
-- **Live Tracks Verified (`v1.2.23`):** Physical iPhone iMessage (`linq_inbound_verified=true`, shared allowlisted line `+12055030508`), Luxor Agent Cloud Linux VM (`luxor_configured=true`, `luxor_live_verified=true`), and Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`).
+- **Live Tracks Verified (`v1.2.24`):** Physical iPhone iMessage (`linq_inbound_verified=true`, shared allowlisted line `+12055030508`), 36s demo video (`/demo.mp4`), Luxor Agent Cloud Linux VM (`luxor_configured=true`, `luxor_live_verified=true`), and Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`).
