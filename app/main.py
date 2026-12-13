@@ -249,19 +249,20 @@ def create_app(
             commands_title = "Audit Commands (Web Tester & Pending iMessage)"
 
         if luxor.luxor_live_verified and cfg.linq_inbound_verified:
-            demo_title = "Real iPhone iMessage Demo (36s Video + Verified Receipts)"
+            demo_title = "36s Montage: 4 Real iPhone iMessage Screenshots + Live Web Companion"
+            safe_phone = html.escape(phone_display)
             demo_summary = (
-                "<div><strong>Physical iPhone &harr; Linq (+12055030508):</strong> verified end-to-end "
-                "(shared line allowlist-gated; Web Brain Tester above is open to all judges).</div>"
+                f"<div><strong>Allowlisted iPhone &harr; Linq ({safe_phone}):</strong> 36s montage of 4 real physical iPhone iMessage screenshots "
+                "(captured on v1.2.23) plus live Web Companion UI (shared line allowlist-gated; run live v1.2.24 checks above).</div>"
                 '<div style="margin-top:8px;">&bull; <strong>START</strong> &rarr; instant command guide (server brain <code>elapsed_ms: 1 ms</code>)</div>'
                 '<div>&bull; <strong>https://merryshipmas.com</strong> &rarr; Luxor Linux VM + Nebius <code>85/100</code> (<code>3.46s</code> brain)</div>'
                 '<div>&bull; <strong>FIX</strong> &rarr; Nebius <code>vercel.json</code> patch (<code>1.87s</code> brain)</div>'
                 '<div>&bull; <strong>https://stripe.com</strong> &rarr; Luxor Linux VM + Nebius <code>98/100</code> (<code>1.74s</code> brain)</div>'
             )
         else:
-            demo_title = "Product Walkthrough Clip (36s Recording)"
+            demo_title = "Demo Montage Clip (36s Recording)"
             demo_summary = (
-                "<div>Pre-recorded walkthrough of the Web Brain Tester and sample audit flow. "
+                "<div>36s montage of real iPhone screenshots + Web Companion capture. "
                 "Live channel badges above promote automatically once local environment checks complete.</div>"
             )
         ujs_tag = (
