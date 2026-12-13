@@ -55,6 +55,28 @@ class Store:
             except sqlite3.OperationalError:
                 pass
 
+    def is_webhook_processed(self, webhook_id: str) -> bool:
+        if not webhook_id:
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM processed_webhooks WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()
+        return row is not None
+
+    def mark_webhook_processed(self, webhook_id: str) -> None:
+        if not webhook_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
+                (webhook_id, time.time()),
+            )
+            conn.execute(
+                "DELETE FROM processed_webhooks WHERE webhook_id IN (SELECT webhook_id FROM processed_webhooks ORDER BY created_at DESC LIMIT -1 OFFSET 2000)"
+            )
+
     def mark_webhook_once(self, webhook_id: str) -> bool:
         """Return True if webhook_id is new and recorded; False if duplicate."""
         if not webhook_id:
@@ -93,7 +115,7 @@ class Store:
         history = list(state.get("history", []))
         history.append({"user": redact_pii(user_msg)[:300], "assistant": redact_pii(bot_reply)[:600]})
         history = history[-6:]
-        final_url = url if url is not None else state.get("last_url")
+        final_url = redact_pii(url) if url is not None else state.get("last_url")
         final_audit = audit if audit is not None else state.get("last_audit")
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -126,10 +148,14 @@ class Store:
         """Persist strictly PII-redacted turn for session-scoped GET /api/turns."""
         clean_user = redact_pii(user_msg)[:500]
         clean_bot = redact_pii(bot_reply)[:1200]
+        clean_meta = redact_pii(json.dumps(meta or {}))
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO turns (chat_id, channel, user_msg, bot_reply, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (chat_id, channel, clean_user, clean_bot, json.dumps(meta or {}), time.time()),
+                (chat_id, channel, clean_user, clean_bot, clean_meta, time.time()),
+            )
+            conn.execute(
+                "DELETE FROM turns WHERE id NOT IN (SELECT id FROM turns ORDER BY id DESC LIMIT 500)"
             )
 
     def recent_turns(self, limit: int = 5, chat_id: str | None = None) -> list[dict[str, Any]]:

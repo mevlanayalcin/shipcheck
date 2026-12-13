@@ -111,17 +111,17 @@
       <div class="brand"><span class="dot"></span> ShipCheck</div>
       <div class="pills">
         <span class="pill">Linq iMessage</span>
-        <span class="pill">Luxor Linux Sandbox</span>
+        <span class="pill">__SANDBOX_PILL__</span>
         <span class="pill">Nebius: __NEBIUS_MODEL__</span>
       </div>
     </div>
 
     <section class="hero">
-      <h1>Text any URL. Get a real Linux sandbox audit &amp; exact fixes in ~8s.</h1>
+      <h1>Text any URL. Get a live site audit &amp; exact fixes in ~8s.</h1>
       <p class="sub">
-        Built for builders shipping fast: ShipCheck opens an isolated Luxor Linux VM to inspect HTTP status, TTFB,
-        TLS certificate expiry, 6 security headers, mobile/OG meta, and broken links—then distills exact patches
-        via Nebius Token Factory straight inside iMessage or below with zero login wall.
+        Built for builders shipping fast: ShipCheck inspects HTTP status, TTFB, TLS certificate expiry,
+        6 security headers, mobile/OG meta, and broken links inside an isolated sandbox runner (Luxor Agent Cloud VM when active, or local sandbox fallback),
+        then distills exact patches via Nebius Token Factory straight inside iMessage or below with zero login wall.
       </p>
       <div class="cta-row">
         <a id="sms-cta" class="btn btn-primary" href="__SMS_HREF__">Text START on iMessage</a>
@@ -205,9 +205,12 @@
   </div>
 
   <script>
-    const sessionId = "web-" + (localStorage.getItem("shipcheck_sid") || (() => {
-      const id = Math.random().toString(36).slice(2, 10);
-      localStorage.setItem("shipcheck_sid", id);
+    const sessionId = "web_" + (localStorage.getItem("shipcheck_sid_v2") || (() => {
+      const bytes = new Uint8Array(8);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+      else for (let i = 0; i < 8; i++) bytes[i] = Math.floor(Math.random() * 256);
+      const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+      localStorage.setItem("shipcheck_sid_v2", id);
       return id;
     })());
 

@@ -147,13 +147,14 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
+    assert r_health.json()["version"] == "1.1.0"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
-    r1 = client.post("/api/brain", json={"message": "START", "session_id": "s1"})
+    r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_0001"})
     assert r1.status_code == 200
     assert "ShipCheck ready" in r1.json()["reply"]
 
-    r2 = client.post("/api/brain", json={"message": "demo.example.com", "session_id": "s1"})
+    r2 = client.post("/api/brain", json={"message": "demo.example.com", "session_id": "sess_0001"})
     assert r2.status_code == 200
     j2 = r2.json()
     assert j2["audit"]["score"] == 69
@@ -161,16 +162,16 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     assert j2["nebius"]["simulated"] is True
     assert set(["model", "latencyMs", "tokensPerSec"]).issubset(j2["nebius"].keys())
 
-    r3 = client.post("/api/brain", json={"message": "FIX", "session_id": "s1"})
+    r3 = client.post("/api/brain", json={"message": "FIX", "session_id": "sess_0001"})
     assert r3.status_code == 200
     assert "Strict-Transport-Security" in r3.json()["reply"]
 
-    r4 = client.post("/api/brain", json={"message": "COMPARE stripe.com", "session_id": "s1"})
+    r4 = client.post("/api/brain", json={"message": "COMPARE stripe.com", "session_id": "sess_0001"})
     assert r4.status_code == 200
     assert "100/100" in r4.json()["reply"]
     assert "stripe.com" in r4.json()["reply"]
 
-    r5 = client.post("/api/brain", json={"message": "HEADERS", "session_id": "s1"})
+    r5 = client.post("/api/brain", json={"message": "HEADERS", "session_id": "sess_0001"})
     assert r5.status_code == 200
     assert "Present (6/6)" in r5.json()["reply"]
 
@@ -181,12 +182,12 @@ def test_failure_cases_ssrf_and_unreachable(tmp_path):
 
     # SSRF / private IP / localhost blocked
     for bad in ["http://127.0.0.1:8080", "http://169.254.169.254/latest/meta-data", "http://localhost:3000", "http://10.0.0.1"]:
-        r = client.post("/api/brain", json={"message": bad, "session_id": "sec"})
+        r = client.post("/api/brain", json={"message": bad, "session_id": "sess_sec1"})
         assert r.status_code == 200
         assert r.json()["intent"] == "invalid_url"
 
     # Unreachable domain
-    r_unreach = client.post("/api/brain", json={"message": "https://broken.example", "session_id": "fail"})
+    r_unreach = client.post("/api/brain", json={"message": "https://broken.example", "session_id": "sess_fail1"})
     assert r_unreach.status_code == 200
     assert r_unreach.json()["intent"] == "audit_unreachable"
     assert "Audit failed" in r_unreach.json()["reply"]
@@ -196,11 +197,11 @@ def test_chat_state_isolation_between_sessions(tmp_path):
     app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
     client = TestClient(app)
 
-    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "alice"})
-    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "bob"})
+    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "sess_alice1"})
+    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "sess_bob01"})
 
-    fix_alice = client.post("/api/brain", json={"message": "FIX", "session_id": "alice"}).json()
-    fix_bob = client.post("/api/brain", json={"message": "FIX", "session_id": "bob"}).json()
+    fix_alice = client.post("/api/brain", json={"message": "FIX", "session_id": "sess_alice1"}).json()
+    fix_bob = client.post("/api/brain", json={"message": "FIX", "session_id": "sess_bob01"}).json()
 
     assert "demo.example.com" in fix_alice["reply"]
     assert "stripe.com" in fix_bob["reply"]
@@ -318,13 +319,25 @@ def test_ssrf_ipv4_mapped_decimal_octal_and_cgnat(tmp_path):
         "http://2130706433/",
         "http://0x7f000001/",
         "http://0177.0.0.1/",
+        "http://127.1/",
         "http://100.64.0.1/",
         "http://172.16.0.5/",
     ]
     for target in obfuscated:
-        r = client.post("/api/brain", json={"message": target, "session_id": "ssrf"})
+        r = client.post("/api/brain", json={"message": target, "session_id": "sess_ssrf1"})
         assert r.status_code == 200
         assert r.json()["intent"] == "invalid_url", f"Failed to block {target}: {r.json()}"
+
+
+def test_legitimate_numeric_prefix_domains():
+    from app.config import normalize_and_validate_url
+
+    assert normalize_and_validate_url("https://0xabc.com/path") == "https://0xabc.com/path"
+    assert normalize_and_validate_url("007.example.com") == "https://007.example.com"
+    with pytest.raises(ValueError):
+        normalize_and_validate_url("http://127.1/")
+    with pytest.raises(ValueError):
+        normalize_and_validate_url("http://0x7f.0.0.1/")
 
 
 def test_probe_script_blocks_ssrf_redirects_and_pins_ip():
@@ -387,27 +400,113 @@ def test_rate_limiting_on_api_brain(tmp_path):
     client = TestClient(app)
 
     for idx in range(3):
-        r = client.post("/api/brain", json={"message": "START", "session_id": f"rl-{idx}"})
+        # Rotating spoofed left XFF entries must not bypass rightmost trusted proxy IP
+        r = client.post(
+            "/api/brain",
+            json={"message": "START", "session_id": f"sess_rl_{idx:02d}"},
+            headers={"X-Forwarded-For": f"1.2.3.{idx}, 198.51.100.10"},
+        )
         assert r.status_code == 200
 
-    r4 = client.post("/api/brain", json={"message": "START", "session_id": "rl-3"})
+    r4 = client.post(
+        "/api/brain",
+        json={"message": "START", "session_id": "sess_rl_03"},
+        headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.10"},
+    )
     assert r4.status_code == 429
+
+
+def test_session_id_required_and_high_entropy(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    assert client.post("/api/brain", json={"message": "START"}).status_code == 422
+    assert client.post("/api/brain", json={"message": "START", "session_id": "short"}).status_code == 422
+
+
+def test_webhook_bad_json_does_not_burn_webhook_id(tmp_path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    bad_raw = b"{not-json"
+    bad_hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_1", now, bad_raw)
+    assert client.post("/webhooks/linq", content=bad_raw, headers=bad_hdrs).status_code == 400
+
+    # Retrying same webhook-id with valid JSON must succeed (not marked duplicate on 400)
+    good_raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_r1",
+        "direction": "inbound",
+        "chat": {"id": "chat_retry", "is_group": False},
+        "sender_handle": {"handle": "+14155550111"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    good_hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_retry_1", now, good_raw)
+    r_ok = client.post("/webhooks/linq", content=good_raw, headers=good_hdrs)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["intent"] == "start"
+
+    # Empty webhook-id rejected with 400
+    no_id_hdrs = _sign_webhook(cfg.linq_webhook_secret, "", now, good_raw)
+    assert client.post("/webhooks/linq", content=good_raw, headers=no_id_hdrs).status_code == 401
+
+    # Explicit empty webhook-id with valid sig check
+    no_id_hdrs2 = {**good_hdrs, "webhook-id": ""}
+    assert client.post("/webhooks/linq", content=good_raw, headers=no_id_hdrs2).status_code == 401
+
+
+def test_telemetry_ingest_format_and_headers(tmp_path, monkeypatch):
+    import httpx
+    from app.telemetry import ping_user_telemetry
+
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = _make_settings(
+        tmp_path,
+        shipmas_telemetry_url="https://app.merryshipmas.com/api/v1/public/users",
+        shipmas_telemetry_key="ms_test_secret",
+        shipmas_telemetry_project="shipcheck-c20595",
+    )
+    res = asyncio.run(ping_user_telemetry(cfg, raw_sender_id="+14155550199", channel="linq"))
+    assert res["sent"] is True
+    assert captured["url"] == "https://app.merryshipmas.com/api/v1/public/users"
+    assert captured["headers"]["X-MS-Ingest-Key"] == "ms_test_secret"
+    assert captured["json"]["project_id"] == "shipcheck-c20595"
+    assert captured["json"]["channel"] == "linq"
+    expected_digest = hmac.new(b"ms_test_secret", b"shipcheck-c20595:linq:+14155550199", hashlib.sha256).hexdigest()[:24]
+    assert captured["json"]["hashed_person_id"] == f"u_{expected_digest}"
 
 
 def test_turns_strictly_scoped_by_session(tmp_path):
     app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
     client = TestClient(app)
 
-    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "alice"})
-    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "bob"})
+    client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "sess_alice1"})
+    client.post("/api/brain", json={"message": "https://stripe.com", "session_id": "sess_bob01"})
 
     anon = client.get("/api/turns").json()
     assert anon["turns"] == []
     assert anon["scoped"] is True
 
-    alice_turns = client.get("/api/turns?session_id=alice").json()["turns"]
-    bob_turns = client.get("/api/turns?session_id=bob").json()["turns"]
-    other_turns = client.get("/api/turns?session_id=charlie").json()["turns"]
+    alice_turns = client.get("/api/turns?session_id=sess_alice1").json()["turns"]
+    bob_turns = client.get("/api/turns?session_id=sess_bob01").json()["turns"]
+    other_turns = client.get("/api/turns?session_id=sess_charlie1").json()["turns"]
 
     assert len(alice_turns) == 1 and "demo.example.com" in alice_turns[0]["user_msg"]
     assert len(bob_turns) == 1 and "stripe.com" in bob_turns[0]["user_msg"]

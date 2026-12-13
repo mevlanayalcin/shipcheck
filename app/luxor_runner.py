@@ -16,7 +16,7 @@ PROBE_SCRIPT = r'''
 import base64, ipaddress, json, re, socket, ssl, sys, time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
+from urllib.request import Request, HTTPRedirectHandler, ProxyHandler, build_opener
 from urllib.error import HTTPError, URLError
 
 url = base64.b64decode(sys.argv[1]).decode("utf-8")
@@ -29,19 +29,27 @@ def _is_forbidden_ip_obj(ip):
             return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT:
         return True
-    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    return not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+def _is_num_label(part):
+    if not part:
+        return False
+    if part.isdigit():
+        return True
+    if part.startswith("0x") and len(part) > 2 and all(c in "0123456789abcdef" for c in part[2:]):
+        return True
+    return False
 
 def _is_non_canonical_host(host):
     h = (host or "").strip().lower().rstrip(".")
     if not h or h in ("localhost", "localhost.localdomain", "metadata.google.internal") or h.endswith((".local", ".internal")):
         return True
-    if h.isdigit() or h.startswith("0x"):
-        return True
     parts = h.split(".")
-    for p in parts:
-        if p.startswith("0x") or (len(p) > 1 and p.startswith("0") and p.isdigit()):
-            return True
-    return False
+    if not all(_is_num_label(p) for p in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    return any(p.startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts)
 
 def _resolve_and_pin(host, port):
     if _is_non_canonical_host(host):
@@ -143,7 +151,7 @@ if parsed0.hostname and is_bad_ip(parsed0.hostname):
     sys.exit(0)
 
 redir = CountingRedirect()
-opener = build_opener(redir)
+opener = build_opener(ProxyHandler({}), redir)
 req = Request(url, headers={"User-Agent": "ShipCheck-Sandbox/1.0 (+https://merryshipmas.com)"})
 
 t0 = time.perf_counter()
@@ -249,7 +257,7 @@ for href in parser.links:
         break
     try:
         lreq = Request(abs_u, method="HEAD", headers={"User-Agent": "ShipCheck-Sandbox/1.0"})
-        with urlopen(lreq, timeout=2.0) as lr:
+        with opener.open(lreq, timeout=2.0) as lr:
             code = getattr(lr, "status", 200)
     except HTTPError as le:
         code = le.code

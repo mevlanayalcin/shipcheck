@@ -5,9 +5,10 @@ from __future__ import annotations
 import html
 import json
 import os
+import subprocess
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -27,11 +28,34 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+APP_VERSION = "1.1.0"
+
+
+def _resolve_commit_sha() -> str:
+    env_sha = os.environ.get("SHIPCHECK_COMMIT", "").strip()
+    if env_sha:
+        return env_sha[:12]
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            cwd=Path(__file__).resolve().parent.parent,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+APP_COMMIT = _resolve_commit_sha()
 
 
 class BrainRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
-    session_id: str = Field(default="web-default", min_length=1, max_length=120)
+    session_id: str = Field(..., min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_-]{8,120}$")
 
 
 def create_app(
@@ -46,13 +70,23 @@ def create_app(
     brain = ShipCheckBrain(cfg, store, luxor, nebius)
     started_at = time.time()
     rate_lock = threading.Lock()
-    rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+    rate_buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def _check_rate_limit(request: Request) -> None:
         fwd = request.headers.get("x-forwarded-for", "")
-        client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+        if fwd.strip():
+            # Rightmost XFF entry is added by our trusted reverse proxy (Caddy); ignore spoofable left entries.
+            client_ip = fwd.split(",")[-1].strip()
+        else:
+            client_ip = request.client.host if request.client else "unknown"
         now = time.monotonic()
         with rate_lock:
+            if client_ip not in rate_buckets:
+                if len(rate_buckets) >= 4096:
+                    rate_buckets.popitem(last=False)
+                rate_buckets[client_ip] = deque()
+            else:
+                rate_buckets.move_to_end(client_ip)
             q = rate_buckets[client_ip]
             while q and now - q[0] > 60.0:
                 q.popleft()
@@ -60,7 +94,7 @@ def create_app(
                 raise HTTPException(status_code=429, detail="Rate limit exceeded (try again in 60s)")
             q.append(now)
 
-    app = FastAPI(title="ShipCheck", version="1.0.0")
+    app = FastAPI(title="ShipCheck", version=APP_VERSION)
     app.state.settings = cfg
     app.state.store = store
     app.state.luxor = luxor
@@ -84,22 +118,25 @@ def create_app(
             .replace("__LINQ_PHONE__", html.escape(phone_display))
             .replace("__LINQ_READY__", "true" if cfg.linq_phone_number else "false")
             .replace("__NEBIUS_MODEL__", html.escape(cfg.nebius_model_id))
+            .replace("__SANDBOX_PILL__", "Luxor Linux Sandbox (Live)" if luxor.luxor_enabled else "Sandbox Probe (Local Fallback)")
             .replace("__UJS_SLOT__", ujs_tag)
         )
         return HTMLResponse(content=rendered, status_code=200)
 
     @app.api_route("/og.svg", methods=["GET", "HEAD"])
     async def og_image() -> Response:
-        svg = """<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+        subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live Site Auditor + Nebius AI."
+        cta = "Text START on iMessage" if cfg.linq_live_replies_enabled else "Try Live Web Auditor"
+        svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#0b0f17"/>
   <rect x="64" y="64" width="1072" height="502" rx="28" fill="#121826" stroke="#24304a" stroke-width="2"/>
   <circle cx="122" cy="130" r="10" fill="#22c55e"/>
   <text x="150" y="139" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="32" font-weight="700">ShipCheck</text>
   <text x="108" y="250" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="60" font-weight="800">Text any URL.</text>
-  <text x="108" y="325" fill="#93c5fd" font-family="system-ui,sans-serif" font-size="52" font-weight="700">Linux Sandbox Audit in ~8s.</text>
+  <text x="108" y="325" fill="#93c5fd" font-family="system-ui,sans-serif" font-size="52" font-weight="700">{subtitle}</text>
   <text x="108" y="405" fill="#93a4bf" font-family="monospace" font-size="26">HTTP · TLS · Security Headers · SEO · Broken Links · Copy-Paste FIX</text>
-  <rect x="108" y="455" width="320" height="54" rx="12" fill="#3b82f6"/>
-  <text x="136" y="490" fill="#ffffff" font-family="system-ui,sans-serif" font-size="24" font-weight="700">Text START on iMessage</text>
+  <rect x="108" y="455" width="340" height="54" rx="12" fill="#3b82f6"/>
+  <text x="136" y="490" fill="#ffffff" font-family="system-ui,sans-serif" font-size="24" font-weight="700">{cta}</text>
 </svg>"""
         return Response(content=svg, media_type="image/svg+xml")
 
@@ -109,7 +146,8 @@ def create_app(
             {
                 "ok": True,
                 "service": "shipcheck",
-                "version": "1.0.0",
+                "version": APP_VERSION,
+                "commit": APP_COMMIT,
                 "uptime_s": int(time.time() - started_at),
                 "components": {
                     "linq_configured": bool(cfg.linq_api_key and cfg.linq_webhook_secret),
@@ -146,17 +184,21 @@ def create_app(
         if not verify_standard_webhook(headers, raw_body, cfg.linq_webhook_secret):
             raise HTTPException(status_code=401, detail="Invalid Standard Webhooks signature")
 
-        webhook_id = headers.get("webhook-id", "")
-        if not store.mark_webhook_once(webhook_id):
-            return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
+        webhook_id = headers.get("webhook-id", "").strip()
+        if not webhook_id:
+            raise HTTPException(status_code=400, detail="Missing webhook-id header")
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
+        if store.is_webhook_processed(webhook_id):
+            return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
+
         inbound = parse_inbound_message(payload)
         if not inbound:
+            store.mark_webhook_processed(webhook_id)
             return JSONResponse({"ok": True, "ignored": True})
 
         await send_typing_indicator(cfg, inbound.chat_id)
@@ -177,6 +219,7 @@ def create_app(
             channel="linq",
             event="audit" if result.get("intent") == "audit" else "message",
         )
+        store.mark_webhook_processed(webhook_id)
         return JSONResponse(
             {
                 "ok": True,

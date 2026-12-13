@@ -83,7 +83,8 @@ def _is_forbidden_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
         return True
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -100,18 +101,24 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     return _is_forbidden_ip_obj(ip)
 
 
-def _is_non_canonical_numeric_host(host: str) -> bool:
-    """Reject decimal (2130706433), hex (0x7f000001), or octal (0177.0.0.1) IP obfuscations."""
-    if host.isdigit():
+def _is_numeric_label(part: str) -> bool:
+    if not part:
+        return False
+    if part.isdigit():
         return True
-    if host.lower().startswith("0x"):
+    if part.startswith("0x") and len(part) > 2 and all(c in "0123456789abcdef" for c in part[2:]):
         return True
-    parts = host.split(".")
-    if all(p.isdigit() or p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts):
-        for p in parts:
-            if p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0") and p.isdigit()):
-                return True
     return False
+
+
+def _is_non_canonical_numeric_host(host: str) -> bool:
+    """Reject decimal (2130706433), short (127.1), hex (0x7f000001), or octal (0177.0.0.1) IP literals without blocking domains like 0xabc.com."""
+    parts = host.lower().split(".")
+    if not all(_is_numeric_label(p) for p in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    return any(p.startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts)
 
 
 def normalize_and_validate_url(raw: str, *, resolve_dns: bool = False) -> str:
