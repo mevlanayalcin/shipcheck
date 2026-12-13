@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,7 +38,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.8"
+APP_VERSION = "1.2.9"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -145,7 +146,14 @@ def create_app(
                 raise HTTPException(status_code=429, detail="Rate limit exceeded (try again in 60s)")
             q.append(now)
 
-    app = FastAPI(title="ShipCheck", version=APP_VERSION)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(luxor.close_sync)
+
+    app = FastAPI(title="ShipCheck", version=APP_VERSION, lifespan=lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.luxor = luxor
@@ -600,7 +608,7 @@ def create_app(
                 }
 
             if send_status.get("transient"):
-                await _bounded(
+                await asyncio.wait_for(
                     asyncio.to_thread(
                         store.release_delivery_transient,
                         webhook_id,
@@ -608,7 +616,7 @@ def create_app(
                         reply_text=reply_text,
                         intent=intent,
                     ),
-                    cap=FINALIZE_RESERVE,
+                    timeout=max(FINALIZE_RESERVE, 0.35),
                 )
                 raise HTTPException(
                     status_code=503,

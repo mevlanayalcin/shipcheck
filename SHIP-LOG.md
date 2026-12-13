@@ -1,14 +1,15 @@
 # ShipCheck — Ship Log
 
-## v1.0.0 (2026-12-13)
-- **Shipped:** Full FastAPI service + companion UI + offline test suite.
-- **Capabilities:**
-  - `START` / `HELP` onboarding
-  - URL normalization & SSRF protection (blocks private/loopback/link-local/metadata ranges)
-  - Luxor Linux VM Sandbox audit script (HTTP status, redirects, TTFB, TLS expiry, 6 security headers, SEO/viewport/OG, login-wall detection, broken link sampling, deterministic 0–100 score)
-  - Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) synthesis with live `{ model, latencyMs, tokensPerSec }` runtime badge
-  - Multi-turn state per `chat_id`: `FIX`, `COMPARE <url2>`, `HEADERS`, `SSL`, `LINKS`
-  - Linq Partner API v3 webhook (`POST /webhooks/linq`) with Standard Webhooks (`whsec_` + 300s replay guard), `webhook-id` deduplication, outbound echo filtering, opt-out filtering, PII redaction, and HMAC-SHA256 server-side telemetry stub.
+## v1.2.9 (2026-12-13 — Operator-Handoff Release)
+- **Shipped & Verified Live (`https://shipcheck.188-42-81-83.sslip.io`):**
+  - FastAPI service + zero-login-wall companion UI (`GET /`, `/og.svg`, `/api/health`, `/api/turns`, `POST /api/brain`, `POST /webhooks/linq`)
+  - Multi-turn web auditor & CLI-style commands (`START`, `HELP`, `<url>`, `FIX`, `COMPARE <url2>`, `HEADERS`, `SSL`, `LINKS`)
+  - Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) live inference with `{ model, latencyMs, tokensPerSec }` runtime telemetry (`audit`, `FIX`, `COMPARE` verified non-fallback)
+  - SSRF/IP-pinning probe (`provider: local_fallback` sanitized subprocess active now; `luxor-ai 1.12.0` SDK path mocked/tested with automatic `local_fallback` recovery, live Cloud VM pending operator activation)
+  - Linq Partner API v3 webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc`) with Standard Webhooks (`whsec_` + 300s replay guard), `256KB`/`64KB` HTTP `413` caps, SQLite lease fencing, atomic opt-out/send barrier, and duplicate-safe `429`/`5xx` handling (physical iPhone SMS round-trip from `+90•••3640` pending operator send; `linq_inbound_verified=false`)
+- **Telemetry Disclosure:**
+  - Single counted `channel="linq"` telemetry event (`real_users: 1`, `probe_verify`) is synthetic verification telemetry only and excluded from organic adoption counts.
 
-## Peer Feedback & Next Versions
-- *(Pending 2/2/1 peer reviews inside app.merryshipmas.com)*
+## Pending Operator & Peer Actions
+- **Operator Actions:** Follow **Operator Activation & Rollback Runbook** in `README.md` for Luxor `#cf-turnstile` + OAuth activation and physical iPhone SMS verification.
+- **Peer Reviews:** *(Pending 2/2/1 peer reviews inside app.merryshipmas.com)*

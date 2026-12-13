@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.8"
+    assert r_health.json()["version"] == "1.2.9"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -1840,7 +1840,7 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
 
     created = []
     terminated = []
-    create_timeouts = []
+    create_kwargs_list = []
 
     class FakeResult:
         def __init__(self, ok: bool, exit_code: int, stdout_text: str):
@@ -1866,7 +1866,7 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
             terminated.append(self.id)
 
     def fake_create(**kwargs):
-        create_timeouts.append(kwargs.get("timeout"))
+        create_kwargs_list.append(kwargs)
         idx = len(created) + 1
         sb = FakeSandbox(f"sb_mock_{idx}", fail_first=(idx == 1))
         created.append(sb)
@@ -1882,12 +1882,17 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
 
     assert len(created) == 2
     assert terminated == ["sb_mock_1"]
-    assert all(t is not None and t <= 10.0 for t in create_timeouts)
+    assert all(k.get("timeout") is not None and k["timeout"] <= 10.0 for k in create_kwargs_list)
+    assert all(k.get("max_duration") == 600 and k.get("idle_timeout_minutes") == 5 for k in create_kwargs_list)
     assert out["sandbox"]["provider"] == "luxor_sandbox"
     assert out["sandbox"]["sandbox_id"] == "sb_mock_2"
     assert out["sandbox"]["simulated"] is False
     assert out["sandbox"]["exit_code"] == 0
     assert out["audit"]["score"] == 92
+
+    runner.close_sync()
+    assert terminated == ["sb_mock_1", "sb_mock_2"]
+    assert runner.current_sandbox_id is None
 
     # Also verify chat_id URL quoting in app.linq.send_reply
     seen_urls = []
@@ -1915,6 +1920,42 @@ def test_luxor_sdk_exec_retry_and_recreate_with_mocked_sdk(tmp_path, monkeypatch
     res_send = asyncio.run(send_reply(send_cfg, chat_id="chat/with space", to_handle="+14155550100", text="hi"))
     assert res_send["sent"] is True
     assert "chat%2Fwith%20space" in seen_urls[0]
+
+
+def test_luxor_failure_falls_back_to_local_probe_and_shutdown_closes_sandbox(tmp_path, monkeypatch):
+    import sys
+    import types
+    from app.luxor_runner import LuxorSandboxRunner
+
+    def failing_create(**kwargs):
+        raise RuntimeError("luxor down")
+
+    fake_mod = types.ModuleType("luxor_ai")
+    fake_mod.Sandbox = types.SimpleNamespace(create=failing_create)
+    monkeypatch.setitem(sys.modules, "luxor_ai", fake_mod)
+    monkeypatch.setattr(
+        "app.luxor_runner._run_probe_locally",
+        lambda url, timeout_sec=8.0: (
+            {"ok": True, "url": url, "final_url": url, "score": 88},
+            42,
+            0,
+        ),
+    )
+
+    cfg = _make_settings(tmp_path, luxor_api_key="lx_test_fallback_key")
+    runner = LuxorSandboxRunner(cfg)
+    out = asyncio.run(runner.audit("https://example.com"))
+    assert out["sandbox"]["provider"] == "local_fallback"
+    assert out["sandbox"]["simulated"] is True
+    assert "fell back" in out["sandbox"]["note"]
+    assert out["audit"]["score"] == 88
+
+    closed = []
+    app = create_app(cfg, probe_override=_fake_probe)
+    monkeypatch.setattr(app.state.luxor, "close_sync", lambda: closed.append(True))
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+    assert closed == [True]
 
 
 

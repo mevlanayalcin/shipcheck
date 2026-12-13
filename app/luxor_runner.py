@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 from .config import Settings
@@ -441,11 +442,13 @@ class LuxorSandboxRunner:
 
         if self._sandbox is None:
             sb = Sandbox.create(
-                name=self.settings.luxor_sandbox_name,
+                name=f"{self.settings.luxor_sandbox_name}-{uuid.uuid4().hex[:6]}",
                 auth_token=self.settings.luxor_api_key,
                 cpu_cores=2,
                 memory_mb=2048,
                 allow_outbound=True,
+                max_duration=600,
+                idle_timeout_minutes=5,
                 timeout=min(10.0, float(self.settings.luxor_exec_timeout_seconds) + 2.0),
             )
             self._sandbox = sb
@@ -509,17 +512,33 @@ class LuxorSandboxRunner:
             }
 
         if self.luxor_enabled:
-            data, dur, exit_code, sb_id = await asyncio.to_thread(self._exec_in_luxor_sync, url)
-            return {
-                "audit": data,
-                "sandbox": {
-                    "provider": "luxor_sandbox",
-                    "sandbox_id": sb_id,
-                    "vm_duration_ms": dur,
-                    "exit_code": exit_code,
-                    "simulated": False,
-                },
-            }
+            try:
+                data, dur, exit_code, sb_id = await asyncio.to_thread(self._exec_in_luxor_sync, url)
+                return {
+                    "audit": data,
+                    "sandbox": {
+                        "provider": "luxor_sandbox",
+                        "sandbox_id": sb_id,
+                        "vm_duration_ms": dur,
+                        "exit_code": exit_code,
+                        "simulated": False,
+                    },
+                }
+            except Exception:
+                data, dur, exit_code = await asyncio.to_thread(
+                    _run_probe_locally, url, self.settings.luxor_exec_timeout_seconds
+                )
+                return {
+                    "audit": data,
+                    "sandbox": {
+                        "provider": "local_fallback",
+                        "sandbox_id": "local-subprocess",
+                        "vm_duration_ms": dur,
+                        "exit_code": exit_code,
+                        "simulated": True,
+                        "note": "Luxor sandbox failed; fell back to local subprocess probe",
+                    },
+                }
 
         data, dur, exit_code = await asyncio.to_thread(
             _run_probe_locally, url, self.settings.luxor_exec_timeout_seconds
@@ -537,9 +556,11 @@ class LuxorSandboxRunner:
         }
 
     def close_sync(self) -> None:
-        if self._sandbox is not None:
-            try:
-                self._sandbox.terminate()
-            except Exception:
-                pass
-            self._sandbox = None
+        with self._sync_lock:
+            if self._sandbox is not None:
+                try:
+                    self._sandbox.terminate()
+                except Exception:
+                    pass
+                self._sandbox = None
+                self._sandbox_id = None

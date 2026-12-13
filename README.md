@@ -1,4 +1,4 @@
-# ShipCheck (v1.2.8 — Operator-Handoff Release)
+# ShipCheck (v1.2.9 — Operator-Handoff Release)
 
 **Test any URL live on the web now for real HTTP/TLS/header/SEO audits & copy-paste fixes in ~8 seconds (physical iPhone iMessage round-trip & Luxor Cloud VM onboarding pending operator completion).**
 
@@ -9,7 +9,7 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.8`), `POST /api/brain` powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.9`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption claims.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly; live Luxor VM path is untested until activated).
@@ -22,7 +22,29 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
    - Uses lease-token-fenced SQLite delivery claims (`webhook_deliveries` with `lease_token`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`), cancellation-checked `claim_delivery` preventing orphaned claims under DB contention, non-blocking `asyncio.to_thread` SQLite calls, atomic opt-out/send barrier (`acquire_send_barrier`), pre-send expiry guard (`MIN_SEND_WINDOW + FINALIZE_RESERVE = 0.55s`), duplicate-safe outbound classification (`429`/pre-send connect errors -> `503` retryable; `5xx` without provider idempotency key -> `ambiguous_timeout` without duplicate resend), `48h` retention including `failed_transient`, and decoupled background telemetry fired only on confirmed `2xx` sends.
 2. **Sandboxed Probe (`app/luxor_runner.py`):**
    - Validates public URLs and blocks SSRF/private/metadata/non-web-port ranges with IP pinning on redirects.
-   - Integrates `luxor-ai` (`1.12.0` installed and verified by mocked-SDK retry/recreate tests and threading-locked session management; live VM execution unverified until `LUXOR_API_KEY` is activated by operator), and executes a sanitized local Python subprocess (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`) with internal `6.5s` `probe_deadline`, malformed-link `ValueError` guard, and sanitized error messages.
+   - Integrates `luxor-ai` (`1.12.0` installed and verified by mocked-SDK retry/recreate tests, shutdown `close_sync` lifecycle, `max_duration=600` / `idle_timeout_minutes=5`, and automatic fallback to `local_fallback` if Luxor create/exec fails; live VM execution unverified until `LUXOR_API_KEY` is activated by operator), and executes a sanitized local Python subprocess (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`) with internal `6.5s` `probe_deadline`, malformed-link `ValueError` guard, and sanitized error messages.
+
+## Operator Activation & Rollback Runbook
+
+### 1. Activate Luxor Agent Cloud (`LUXOR_API_KEY`)
+1. Complete Cloudflare Turnstile (`#cf-turnstile`) + OAuth in a visible browser at `https://app.luxor.ai/auth/registration?event=merry-shipmas` or via the fresh 15-minute `luxor onboard --no-wait` URL from `bedirai-prod-2`.
+2. Set `LUXOR_API_KEY=<lx_... or tk_...>` inside `/opt/shipcheck/.env` on `bedirai-prod-2` and restart:
+   ```bash
+   sudo systemctl restart shipcheck.service
+   ```
+3. **Post-activation checks:**
+   - `curl -sS https://shipcheck.188-42-81-83.sslip.io/api/health` -> `"luxor_configured": true`.
+   - `POST /api/brain` with `{"session_id":"verify_luxor_0001","message":"https://merryshipmas.com"}` -> `sandbox.provider == "luxor_sandbox"` and `sandbox.simulated == false` (note: if Luxor creation/execution errors, ShipCheck automatically falls back to `sandbox.provider == "local_fallback"` with `simulated: true` so the Web Auditor stays up).
+4. **Rollback:** Clear or remove `LUXOR_API_KEY=` in `/opt/shipcheck/.env` and run `sudo systemctl restart shipcheck.service`.
+
+### 2. Verify Physical iPhone SMS Round-Trip (`LINQ_INBOUND_VERIFIED`)
+1. On allowlisted iPhone (`+90•••3640`), send `START`, `https://merryshipmas.com`, `FIX`, and `COMPARE https://stripe.com` to `+12055030508`.
+2. **Pre-promotion checks:** Confirm replies arrive on iPhone and `/opt/shipcheck/shipcheck.db` records real `webhook_deliveries` rows with `status = 'delivered'`.
+3. Only AFTER physical SMS replies succeed, set `LINQ_INBOUND_VERIFIED=true` in `/opt/shipcheck/.env` (keep `LINQ_LINE_MODE=shared` unless upgraded to a Dedicated line) and run `sudo systemctl restart shipcheck.service`.
+4. **Rollback:** Set `LINQ_INBOUND_VERIFIED=false` in `/opt/shipcheck/.env` and run `sudo systemctl restart shipcheck.service`.
+
+### 3. Telemetry Hygiene
+- Keep the single synthetic `probe_verify` ping (`real_users: 1`) disclosed as non-organic (or request organizer removal/annotation) in every submission note.
 3. **Open-Model Synthesis (`app/nebius_client.py`):**
    - Calls `https://api.tokenfactory.nebius.com/v1` with `NEBIUS_MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017` to produce a crisp 3-line iMessage audit or tailored `FIX` / `COMPARE` patches under a strict `<15s` SLA.
    - Reports real `{ model, latencyMs, tokensPerSec }` telemetry on every live call.
