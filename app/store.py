@@ -33,6 +33,7 @@ class Store:
                     last_url TEXT,
                     last_audit_json TEXT,
                     history_json TEXT NOT NULL DEFAULT '[]',
+                    opted_out INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS turns (
@@ -50,56 +51,68 @@ class Store:
                 );
                 """
             )
-            try:
-                conn.execute("ALTER TABLE turns ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
-            except sqlite3.OperationalError:
-                pass
-
-    def is_webhook_processed(self, webhook_id: str) -> bool:
-        if not webhook_id:
-            return False
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM processed_webhooks WHERE webhook_id = ?",
-                (webhook_id,),
-            ).fetchone()
-        return row is not None
-
-    def mark_webhook_processed(self, webhook_id: str) -> None:
-        if not webhook_id:
-            return
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
-                (webhook_id, time.time()),
-            )
-            conn.execute(
-                "DELETE FROM processed_webhooks WHERE webhook_id IN (SELECT webhook_id FROM processed_webhooks ORDER BY created_at DESC LIMIT -1 OFFSET 2000)"
-            )
+            for alter in (
+                "ALTER TABLE turns ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE chats ADD COLUMN opted_out INTEGER NOT NULL DEFAULT 0",
+            ):
+                try:
+                    conn.execute(alter)
+                except sqlite3.OperationalError:
+                    pass
 
     def mark_webhook_once(self, webhook_id: str) -> bool:
-        """Return True if webhook_id is new and recorded; False if duplicate."""
+        """Atomically claim webhook_id; return True if new, False if duplicate."""
         if not webhook_id:
-            return True
+            return False
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
                 (webhook_id, time.time()),
             )
+            if cur.rowcount == 1:
+                conn.execute(
+                    "DELETE FROM processed_webhooks WHERE webhook_id IN (SELECT webhook_id FROM processed_webhooks ORDER BY created_at DESC LIMIT -1 OFFSET 2000)"
+                )
             return cur.rowcount == 1
+
+    def release_webhook(self, webhook_id: str) -> None:
+        """Release a claimed webhook_id on transient processing failure so retries work."""
+        if not webhook_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+
+    def is_opted_out(self, chat_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT opted_out FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row and row["opted_out"])
+
+    def set_opted_out(self, chat_id: str, opted_out: bool) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chats (chat_id, history_json, opted_out, updated_at)
+                VALUES (?, '[]', ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    opted_out = excluded.opted_out,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, 1 if opted_out else 0, time.time()),
+            )
 
     def get_chat_state(self, chat_id: str) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT last_url, last_audit_json, history_json, updated_at FROM chats WHERE chat_id = ?",
+                "SELECT last_url, last_audit_json, history_json, opted_out, updated_at FROM chats WHERE chat_id = ?",
                 (chat_id,),
             ).fetchone()
         if not row:
-            return {"last_url": None, "last_audit": None, "history": [], "updated_at": None}
+            return {"last_url": None, "last_audit": None, "history": [], "opted_out": False, "updated_at": None}
         return {
             "last_url": row["last_url"],
             "last_audit": json.loads(row["last_audit_json"]) if row["last_audit_json"] else None,
             "history": json.loads(row["history_json"]) if row["history_json"] else [],
+            "opted_out": bool(row["opted_out"]),
             "updated_at": row["updated_at"],
         }
 
@@ -111,13 +124,20 @@ class Store:
         user_msg: str,
         bot_reply: str,
     ) -> None:
-        state = self.get_chat_state(chat_id)
-        history = list(state.get("history", []))
-        history.append({"user": redact_pii(user_msg)[:300], "assistant": redact_pii(bot_reply)[:600]})
-        history = history[-6:]
-        final_url = redact_pii(url) if url is not None else state.get("last_url")
-        final_audit = audit if audit is not None else state.get("last_audit")
         with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT last_url, last_audit_json, history_json FROM chats WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            history = json.loads(row["history_json"]) if (row and row["history_json"]) else []
+            history.append({"user": redact_pii(user_msg)[:300], "assistant": redact_pii(bot_reply)[:600]})
+            history = history[-6:]
+            final_url = url if url is not None else (row["last_url"] if row else None)
+            final_audit = (
+                audit
+                if audit is not None
+                else (json.loads(row["last_audit_json"]) if (row and row["last_audit_json"]) else None)
+            )
             conn.execute(
                 """
                 INSERT INTO chats (chat_id, last_url, last_audit_json, history_json, updated_at)
@@ -137,6 +157,16 @@ class Store:
                 ),
             )
 
+    @staticmethod
+    def _redact_meta(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return redact_pii(obj)
+        if isinstance(obj, dict):
+            return {k: Store._redact_meta(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [Store._redact_meta(v) for v in obj]
+        return obj
+
     def record_turn(
         self,
         channel: str,
@@ -148,7 +178,7 @@ class Store:
         """Persist strictly PII-redacted turn for session-scoped GET /api/turns."""
         clean_user = redact_pii(user_msg)[:500]
         clean_bot = redact_pii(bot_reply)[:1200]
-        clean_meta = redact_pii(json.dumps(meta or {}))
+        clean_meta = json.dumps(self._redact_meta(meta or {}))
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO turns (chat_id, channel, user_msg, bot_reply, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",

@@ -74,13 +74,23 @@ _DOMAIN_RE = re.compile(
 )
 _BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_SIXTO4_NET = ipaddress.ip_network("2002::/16")
+_DEFAULT_BLOCKED_IPS = {"188.42.81.232"}
+_ALLOWED_PORTS = {80, 443}
 
 
 def _is_forbidden_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        if _is_forbidden_ip_obj(ip.ipv4_mapped):
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and _is_forbidden_ip_obj(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and _is_forbidden_ip_obj(ip.sixtofour):
+            return True
+        if ip in _NAT64_NET or ip in _SIXTO4_NET:
             return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    if str(ip) in _DEFAULT_BLOCKED_IPS:
         return True
     return (
         not ip.is_global
@@ -137,6 +147,9 @@ def normalize_and_validate_url(raw: str, *, resolve_dns: bool = False) -> str:
     parsed = urlparse(candidate)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("Only http and https URLs are supported.")
+
+    if parsed.port is not None and parsed.port not in _ALLOWED_PORTS:
+        raise ValueError(f"Port {parsed.port} is not allowed (only 80 and 443).")
 
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):

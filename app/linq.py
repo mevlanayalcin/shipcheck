@@ -61,7 +61,7 @@ def verify_standard_webhook(
     except Exception:
         return False
 
-    signed_content = f"{wh_id}.{wh_ts}.{raw_body.decode('utf-8', errors='strict')}".encode("utf-8")
+    signed_content = f"{wh_id}.{wh_ts}.".encode("utf-8") + raw_body
     expected_b64 = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest()).decode(
         "ascii"
     )
@@ -76,10 +76,32 @@ def verify_standard_webhook(
 
 def _is_opt_out(text: str) -> bool:
     trimmed = text.strip()
-    if trimmed in _OPT_OUT_EXACT:
+    if trimmed.upper() in _OPT_OUT_EXACT:
         return True
     compact = trimmed.lower().replace(" ", "").replace("-", "")
     return compact == "optout"
+
+
+def extract_opt_out_chat_id(payload: dict[str, Any]) -> str | None:
+    """Return chat_id if payload is an inbound opt-out keyword, else None."""
+    event_type = payload.get("event_type") or payload.get("event") or ""
+    if event_type and event_type != "message.received":
+        return None
+    if "direction" in payload or "sender_handle" in payload:
+        if payload.get("direction") != "inbound":
+            return None
+        chat_id = str((payload.get("chat") or {}).get("id") or "")
+        text = _extract_parts_text(payload.get("parts")) or str(payload.get("text") or "")
+    else:
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        msg = data.get("message") if isinstance(data.get("message"), dict) else data
+        if msg.get("is_from_me") is True or data.get("is_from_me") is True:
+            return None
+        chat_id = str(data.get("chat_id") or (data.get("chat") or {}).get("id") or "")
+        text = _extract_parts_text(msg.get("parts")) or str(msg.get("text") or "")
+    if chat_id and text.strip() and _is_opt_out(text):
+        return chat_id
+    return None
 
 
 def _extract_parts_text(parts: list[dict[str, Any]] | None) -> str:

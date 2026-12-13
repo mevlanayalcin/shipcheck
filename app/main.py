@@ -13,13 +13,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dotenv import load_dotenv
+import re
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .brain import ShipCheckBrain
 from .config import Settings
-from .linq import parse_inbound_message, send_reply, send_typing_indicator, verify_standard_webhook
+from .linq import (
+    extract_opt_out_chat_id,
+    parse_inbound_message,
+    send_reply,
+    send_typing_indicator,
+    verify_standard_webhook,
+)
 from .luxor_runner import LuxorSandboxRunner
 from .nebius_client import NebiusClient
 from .store import Store
@@ -28,7 +35,8 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
+SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
 def _resolve_commit_sha() -> str:
@@ -55,7 +63,7 @@ APP_COMMIT = _resolve_commit_sha()
 
 class BrainRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
-    session_id: str = Field(..., min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_-]{8,120}$")
+    session_id: str = Field(..., min_length=16, max_length=120, pattern=SESSION_ID_RE)
 
 
 def create_app(
@@ -163,10 +171,13 @@ def create_app(
         )
 
     @app.get("/api/turns")
-    async def turns(session_id: str = "") -> JSONResponse:
+    async def turns(request: Request, session_id: str = "") -> JSONResponse:
+        _check_rate_limit(request)
         sid = session_id.strip()
         if not sid:
             return JSONResponse({"turns": [], "scoped": True})
+        if not re.fullmatch(SESSION_ID_RE, sid):
+            raise HTTPException(status_code=422, detail="Invalid session_id format")
         return JSONResponse({"turns": store.recent_turns(limit=5, chat_id=f"web:{sid}"), "scoped": True})
 
     @app.post("/api/brain")
@@ -193,42 +204,54 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-        if store.is_webhook_processed(webhook_id):
+        if not store.mark_webhook_once(webhook_id):
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
 
-        inbound = parse_inbound_message(payload)
-        if not inbound:
-            store.mark_webhook_processed(webhook_id)
-            return JSONResponse({"ok": True, "ignored": True})
+        try:
+            opt_out_chat = extract_opt_out_chat_id(payload)
+            if opt_out_chat:
+                store.set_opted_out(f"linq:{opt_out_chat}", True)
+                return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
-        await send_typing_indicator(cfg, inbound.chat_id)
-        result = await brain.handle_message(
-            chat_id=f"linq:{inbound.chat_id}",
-            message=inbound.text,
-            channel="linq",
-        )
-        send_status = await send_reply(
-            cfg,
-            chat_id=inbound.chat_id,
-            to_handle=inbound.sender_handle,
-            text=result["reply"],
-        )
-        telemetry_status = await ping_user_telemetry(
-            cfg,
-            raw_sender_id=inbound.sender_handle or inbound.chat_id,
-            channel="linq",
-            event="audit" if result.get("intent") == "audit" else "message",
-        )
-        store.mark_webhook_processed(webhook_id)
-        return JSONResponse(
-            {
-                "ok": True,
-                "intent": result.get("intent"),
-                "send": send_status,
-                "telemetry": telemetry_status,
-                "elapsed_ms": result.get("elapsed_ms"),
-            }
-        )
+            inbound = parse_inbound_message(payload)
+            if not inbound:
+                return JSONResponse({"ok": True, "ignored": True})
+
+            chat_key = f"linq:{inbound.chat_id}"
+            if store.is_opted_out(chat_key):
+                # Non-opt-out inbound message clears opt-out per Linq specification.
+                store.set_opted_out(chat_key, False)
+
+            await send_typing_indicator(cfg, inbound.chat_id)
+            result = await brain.handle_message(
+                chat_id=chat_key,
+                message=inbound.text,
+                channel="linq",
+            )
+            send_status = await send_reply(
+                cfg,
+                chat_id=inbound.chat_id,
+                to_handle=inbound.sender_handle,
+                text=result["reply"],
+            )
+            telemetry_status = await ping_user_telemetry(
+                cfg,
+                raw_sender_id=inbound.sender_handle or inbound.chat_id,
+                channel="linq",
+                event="audit" if result.get("intent") == "audit" else "message",
+            )
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "intent": result.get("intent"),
+                    "send": send_status,
+                    "telemetry": telemetry_status,
+                    "elapsed_ms": result.get("elapsed_ms"),
+                }
+            )
+        except Exception:
+            store.release_webhook(webhook_id)
+            raise
 
     return app
 

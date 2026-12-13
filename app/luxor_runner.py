@@ -22,12 +22,22 @@ from urllib.error import HTTPError, URLError
 url = base64.b64decode(sys.argv[1]).decode("utf-8")
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_SIXTO4 = ipaddress.ip_network("2002::/16")
+_BLOCKED_PUBLIC_IPS = {"188.42.81.232"}
+_ALLOWED_PORTS = {80, 443}
 
 def _is_forbidden_ip_obj(ip):
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        if _is_forbidden_ip_obj(ip.ipv4_mapped):
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and _is_forbidden_ip_obj(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and _is_forbidden_ip_obj(ip.sixtofour):
+            return True
+        if ip in _NAT64 or ip in _SIXTO4:
             return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT:
+        return True
+    if str(ip) in _BLOCKED_PUBLIC_IPS:
         return True
     return not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
 
@@ -76,7 +86,9 @@ def _resolve_and_pin(host, port):
 
 _orig_create_connection = socket.create_connection
 def _pinned_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
-    host, port = address[0], address[1]
+    host, port = address[0], int(address[1])
+    if port not in _ALLOWED_PORTS:
+        raise OSError(f"Blocked non-web port: {port}")
     pinned_ip = _resolve_and_pin(host, port)
     return _orig_create_connection((pinned_ip, port), timeout, source_address)
 
@@ -141,6 +153,8 @@ class CountingRedirect(HTTPRedirectHandler):
         parsed = urlparse(newurl)
         if parsed.scheme not in ("http", "https"):
             raise URLError("Blocked redirect to unsupported scheme")
+        if parsed.port is not None and parsed.port not in _ALLOWED_PORTS:
+            raise URLError("Blocked redirect to non-web port")
         if not parsed.hostname or is_bad_ip(parsed.hostname):
             raise URLError("Blocked redirect to private or forbidden IP")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
