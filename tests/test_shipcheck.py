@@ -602,7 +602,7 @@ def test_webhook_atomic_dedup_and_rollback_on_failure(tmp_path, monkeypatch):
 
 
 def test_turns_validates_session_id_and_rate_limits(tmp_path):
-    cfg = _make_settings(tmp_path, rate_limit_per_min=2)
+    cfg = _make_settings(tmp_path, rate_limit_per_min=3)
     app = create_app(cfg, probe_override=_fake_probe)
     client = TestClient(app)
 
