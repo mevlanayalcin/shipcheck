@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -3807,11 +3808,5 @@ def test_demo_mp4_served_with_video_content_type(tmp_path: Path) -> None:
         assert r_range.status_code == 206
         assert r_range.headers["content-range"].startswith("bytes 0-1/")
         assert len(r_range.content) == 2
-
-
-
-
-
-
 
 

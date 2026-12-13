@@ -253,7 +253,7 @@ def create_app(
             safe_phone = html.escape(phone_display)
             demo_summary = (
                 f"<div><strong>Allowlisted iPhone &harr; Linq ({safe_phone}):</strong> 36s montage of 4 real physical iPhone iMessage screenshots "
-                "(captured on v1.2.23) plus live Web Companion UI (shared line allowlist-gated; run live v1.2.24 checks above).</div>"
+                "(captured pre-v1.2.24) plus live Web Companion UI (shared line allowlist-gated; run live v1.2.24 checks above).</div>"
                 '<div style="margin-top:8px;">&bull; <strong>START</strong> &rarr; instant command guide (server brain <code>elapsed_ms: 1 ms</code>)</div>'
                 '<div>&bull; <strong>https://merryshipmas.com</strong> &rarr; Luxor Linux VM + Nebius <code>85/100</code> (<code>3.46s</code> brain)</div>'
                 '<div>&bull; <strong>FIX</strong> &rarr; Nebius <code>vercel.json</code> patch (<code>1.87s</code> brain)</div>'
