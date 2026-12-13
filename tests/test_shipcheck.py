@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.13"
+    assert r_health.json()["version"] == "1.2.14"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -2168,45 +2168,72 @@ def test_sqlite_writer_contention_rolls_back_cancelled_claim_no_orphan(tmp_path)
 
 
 def test_child_subprocess_external_network_is_blocked_in_offline_suite():
+    import pathlib
+    import shutil
     import socket
     import subprocess
     import sys
 
-    # 1. Parent DNS blocked
+    # 1. OS kernel seccomp-bpf filter is active on this process (Seccomp: 2)
+    status_txt = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
+    assert "Seccomp:\t2" in status_txt
+
+    # 2. Parent DNS blocked (non-allowlisted host) & kernel blocks AF_INET/AF_INET6 sockets
     with pytest.raises(AssertionError, match="Real DNS lookup blocked"):
         socket.getaddrinfo("nonlocal-blocked.org", 80)
 
-    # 2. Parent direct non-loopback TCP connect & create_connection blocked
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        with pytest.raises(AssertionError, match="External TCP connect blocked"):
-            s.connect(("93.184.216.34", 80))
-    finally:
-        s.close()
-    with pytest.raises(AssertionError, match="External create_connection blocked"):
-        socket.create_connection(("93.184.216.34", 80), timeout=1.0)
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        with pytest.raises(PermissionError):
+            socket.socket(fam, socket.SOCK_STREAM)
 
-    # 3. Child process DNS & direct non-loopback IP TCP connect blocked
+    # 3. Clean-env isolated Python child (-I -S -E, env={}) cannot open TCP, UDP, IPv6 sockets or resolve DNS
     for snippet in (
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM)",
+        "import socket; socket.socket(socket.AF_INET6, socket.SOCK_STREAM)",
         "import socket; socket.getaddrinfo('nonlocal-blocked.org', 80)",
-        "import socket; s=socket.socket(); s.connect(('93.184.216.34', 80))",
-        "import socket; socket.create_connection(('93.184.216.34', 80), timeout=1)",
     ):
-        proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-E", "-c", snippet],
+            env={},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         assert proc.returncode != 0
-        assert "External network/DNS blocked" in proc.stderr
+        assert "PermissionError" in proc.stderr or "gaierror" in proc.stderr
 
-    # 4. Grandchild process-tree via nested Popen also blocks direct IP connect
+    # 4. Clean-env non-Python native binary (/usr/bin/curl, env={}) is blocked immediately by kernel seccomp
+    curl_bin = shutil.which("curl")
+    assert curl_bin
+    t0 = time.perf_counter()
+    proc_curl = subprocess.run(
+        [curl_bin, "-sS", "--max-time", "2", "http://93.184.216.34/"],
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc_curl.returncode != 0
+    assert (time.perf_counter() - t0) < 1.0
+
+    # 5. Clean-env nested grandchild process-tree via Popen also inherits kernel denial
     nested = (
         "import subprocess, sys; "
-        "p = subprocess.Popen([sys.executable, '-c', \"import socket; socket.socket().connect(('93.184.216.34', 80))\"], "
-        "stderr=subprocess.PIPE, text=True); "
+        "p = subprocess.Popen([sys.executable, '-I', '-c', \"import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)\"], "
+        "env={}, stderr=subprocess.PIPE, text=True); "
         "_, err = p.communicate(timeout=5); "
         "sys.stderr.write(err); sys.exit(p.returncode)"
     )
-    proc_gc = subprocess.run([sys.executable, "-c", nested], capture_output=True, text=True, timeout=10)
+    proc_gc = subprocess.run(
+        [sys.executable, "-I", "-c", nested],
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     assert proc_gc.returncode != 0
-    assert "External network/DNS blocked" in proc_gc.stderr
+    assert "PermissionError" in proc_gc.stderr
 
 
 def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monkeypatch):
@@ -2253,6 +2280,7 @@ def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monke
     # 1. Zero-exit probe returning ok=False must NOT promote luxor_live_verified
     out1 = asyncio.run(runner.audit("https://example.com"))
     assert out1["sandbox"]["provider"] == "luxor_sandbox"
+    assert out1["sandbox"]["probe_ok"] is False
     assert out1["audit"]["ok"] is False
     assert runner.luxor_live_verified is False
 
@@ -2260,6 +2288,7 @@ def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monke
     probe_ok = True
     out2 = asyncio.run(runner.audit("https://example.com"))
     assert out2["sandbox"]["provider"] == "luxor_sandbox"
+    assert out2["sandbox"]["probe_ok"] is True
     assert out2["audit"]["ok"] is True
     assert runner.luxor_live_verified is True
 
@@ -2271,32 +2300,423 @@ def test_luxor_zero_exit_ok_false_does_not_promote_live_verified(tmp_path, monke
     fake_mod.Sandbox = types.SimpleNamespace(create=_boom)
     out3 = asyncio.run(runner.audit("https://example.com"))
     assert out3["sandbox"]["provider"] == "local_fallback"
+    assert out3["sandbox"]["probe_ok"] is True
     assert runner.luxor_live_verified is False
 
 
-def test_cancelled_claim_late_commit_reconciles_via_lease_token_without_touching_retry(tmp_path):
+def test_cancelled_claim_late_commit_reconciles_via_lease_token_without_touching_retry(tmp_path, monkeypatch):
+    import sqlite3
     import threading
-    from app.store import Store
+    import app.store as store_mod
 
-    store = Store(str(tmp_path / "reconcile.db"))
+    orig_connect = sqlite3.connect
 
-    # 1. Post-commit cancellation inside claim_delivery reconciles its own lease_token immediately
-    ev = threading.Event()
-    ev.set()
-    st, _, tok = store.claim_delivery("wh_rec_1", lease_token="tok_cancelled", cancel_event=ev)
-    assert st == "cancelled" and tok == ""
-    assert store.get_delivery("wh_rec_1") is None
+    class _ConnProxy:
+        def __init__(self, real, on_insert=None, on_commit=None):
+            object.__setattr__(self, "_real", real)
+            object.__setattr__(self, "_on_insert", on_insert)
+            object.__setattr__(self, "_on_commit", on_commit)
+            object.__setattr__(self, "_saw_insert", False)
 
-    # 2. If an orphaned row from stale token tok_old is superseded by retry tok_new,
-    #    late fenced reconciliation using tok_old MUST NOT delete tok_new
-    st_new, _, tok_new = store.claim_delivery("wh_rec_2", lease_token="tok_new")
-    assert st_new == "claimed" and tok_new == "tok_new"
-    assert store.clear_delivery_claim("wh_rec_2", lease_token="tok_old") is False
-    assert store.get_delivery("wh_rec_2")["lease_token"] == "tok_new"
+        def __getattr__(self, name):
+            return getattr(self._real, name)
 
-    # 3. Fenced reconciliation with matching orphaned token cleans up cleanly
-    assert store.clear_delivery_claim("wh_rec_2", lease_token="tok_new") is True
-    assert store.get_delivery("wh_rec_2") is None
+        def __setattr__(self, name, value):
+            setattr(self._real, name, value)
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._real.__exit__(*args)
+
+        def execute(self, sql, *args, **kwargs):
+            res = self._real.execute(sql, *args, **kwargs)
+            sql_u = sql.strip().upper()
+            if "INSERT INTO WEBHOOK_DELIVERIES" in sql_u:
+                object.__setattr__(self, "_saw_insert", True)
+                if self._on_insert:
+                    self._on_insert()
+            elif sql_u == "COMMIT" and self._saw_insert and self._on_commit:
+                self._on_commit()
+            return res
+
+    # A. Pre-COMMIT cancel (after BEGIN + INSERT, before COMMIT) rolls back cleanly with 0 rows committed
+    store_a = store_mod.Store(str(tmp_path / "reconcile_a.db"))
+    ev_a = threading.Event()
+    monkeypatch.setattr(
+        store_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _ConnProxy(orig_connect(*a, **kw), on_insert=lambda: ev_a.set()),
+    )
+    st_a, _, tok_a = store_a.claim_delivery("wh_pre_A", lease_token="tok_pre_A", cancel_event=ev_a)
+    assert st_a == "cancelled" and tok_a == ""
+    assert store_a.get_delivery("wh_pre_A") is None
+    with orig_connect(store_a.db_path) as chk_a:
+        assert chk_a.execute("SELECT COUNT(*) FROM processed_webhooks WHERE webhook_id='wh_pre_A'").fetchone()[0] == 0
+
+    # B. True post-COMMIT cancel: COMMIT lands in DB first, then cancel_event fires -> fenced delete cleans up
+    store_b = store_mod.Store(str(tmp_path / "reconcile_b.db"))
+    ev_b = threading.Event()
+    committed_seen = []
+
+    def _on_commit_b():
+        with orig_connect(store_b.db_path) as rdb:
+            row = rdb.execute(
+                "SELECT status, lease_token FROM webhook_deliveries WHERE webhook_id='wh_post_B'"
+            ).fetchone()
+            committed_seen.append(tuple(row) if row else None)
+        ev_b.set()
+
+    monkeypatch.setattr(
+        store_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _ConnProxy(orig_connect(*a, **kw), on_commit=_on_commit_b),
+    )
+    st_b, _, tok_b = store_b.claim_delivery("wh_post_B", lease_token="tok_post_B", cancel_event=ev_b)
+    assert committed_seen == [("in_flight", "tok_post_B")]
+    assert st_b == "cancelled" and tok_b == ""
+    assert store_b.get_delivery("wh_post_B") is None
+    with orig_connect(store_b.db_path) as chk_b:
+        assert chk_b.execute("SELECT COUNT(*) FROM processed_webhooks WHERE webhook_id='wh_post_B'").fetchone()[0] == 0
+
+    # C. True post-COMMIT cancel when superseded by tok_superseding preserves newer lease & processed_webhooks
+    store_c = store_mod.Store(str(tmp_path / "reconcile_c.db"))
+    ev_c = threading.Event()
+
+    def _on_commit_c():
+        with orig_connect(store_c.db_path) as wdb:
+            wdb.execute(
+                "UPDATE webhook_deliveries SET lease_token='tok_superseding' WHERE webhook_id='wh_post_C'"
+            )
+            wdb.commit()
+        ev_c.set()
+
+    monkeypatch.setattr(
+        store_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _ConnProxy(orig_connect(*a, **kw), on_commit=_on_commit_c),
+    )
+    st_c, _, tok_c = store_c.claim_delivery("wh_post_C", lease_token="tok_old_C", cancel_event=ev_c)
+    assert st_c == "cancelled" and tok_c == ""
+    assert store_c.get_delivery("wh_post_C")["lease_token"] == "tok_superseding"
+    with orig_connect(store_c.db_path) as chk_c:
+        assert chk_c.execute("SELECT COUNT(*) FROM processed_webhooks WHERE webhook_id='wh_post_C'").fetchone()[0] == 1
+
+    # D. HTTP /webhooks/linq post-COMMIT timeout exercises _schedule_claim_reconcile & allows clean retry
+    monkeypatch.setattr(store_mod.sqlite3, "connect", orig_connect)
+    cfg = _make_settings(tmp_path, db_path=str(tmp_path / "http_reconcile.db"), linq_live_replies_enabled=False)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=0.35)
+    delayed_once = [False]
+
+    def _on_commit_http():
+        if not delayed_once[0]:
+            delayed_once[0] = True
+            time.sleep(0.45)
+
+    monkeypatch.setattr(
+        store_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: _ConnProxy(orig_connect(*a, **kw), on_commit=_on_commit_http),
+    )
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_http_late",
+        "direction": "inbound",
+        "chat": {"id": "chat_http_late", "is_group": False},
+        "sender_handle": {"handle": "+14155550177"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_http_late_1", now, raw)
+
+    with TestClient(app) as client:
+        r_503 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_503.status_code == 503
+        # Wait briefly for post-COMMIT cancellation & _schedule_claim_reconcile to clear orphan
+        deadline_w = time.monotonic() + 1.5
+        while time.monotonic() < deadline_w:
+            if app.state.store.get_delivery("wh_http_late_1") is None:
+                break
+            time.sleep(0.05)
+        assert app.state.store.get_delivery("wh_http_late_1") is None
+        r_ok = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r_ok.status_code == 200
+        assert r_ok.json()["intent"] == "start"
+
+
+def test_ui_render_luxor_gates_probe_ok_and_clears_stale_receipts_on_fix(tmp_path):
+    import re
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin
+
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+    html = client.get("/").text
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.S)
+    assert scripts
+    page_script = "\n".join(scripts)
+
+    harness = """
+const vm = require("vm");
+const fs = require("fs");
+const pageScript = fs.readFileSync(0, "utf8");
+
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    textContent: "",
+    className: "",
+    disabled: false,
+    style: {},
+    children: [],
+    appendChild(child) { this.children.push(child); },
+  };
+}
+
+const elementIds = [
+  "msg-input", "send-btn", "reply-box",
+  "nb-model", "nb-lat", "nb-tps", "nb-mode",
+  "lx-title", "lx-id-label", "lx-dur-label", "lx-prov", "lx-id", "lx-dur", "lx-exit",
+  "audit-score", "audit-url", "audit-checks",
+  "turns-list", "sandbox-pill", "health-box",
+];
+const elements = Object.fromEntries(elementIds.map(id => [id, makeEl(id)]));
+const storage = new Map();
+
+const brainQueue = [
+  // Turn 1: luxor_sandbox zero-exit probe with probe_ok=false / audit.ok=false
+  {
+    reply: "Audit failed: HTTP 502",
+    intent: "audit_unreachable",
+    audit: { ok: false, url: "https://bad.example" },
+    sandbox: { provider: "luxor_sandbox", sandbox_id: "sb_fail_1", vm_duration_ms: 41, exit_code: 0, simulated: false, probe_ok: false },
+    nebius: null,
+  },
+  // Turn 2: luxor_sandbox live ok=true
+  {
+    reply: "Score 92/100",
+    intent: "audit",
+    audit: { ok: true, score: 92, final_url: "https://good.example/", status_code: 200, ttfb_ms: 55, tls: { days_remaining: 90 }, security_headers: { hsts: true }, broken_links: [] },
+    sandbox: { provider: "luxor_sandbox", sandbox_id: "sb_live_1", vm_duration_ms: 88, exit_code: 0, simulated: false, probe_ok: true },
+    nebius: { model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", latencyMs: 410, tokensPerSec: 130, simulated: false, fallback: false },
+  },
+  // Turn 3: FIX (sandbox=null -> must clear stale Luxor receipt!)
+  {
+    reply: "Add Strict-Transport-Security",
+    intent: "fix",
+    audit: { ok: true, score: 92, final_url: "https://good.example/", status_code: 200, ttfb_ms: 55, tls: { days_remaining: 90 }, security_headers: { hsts: true }, broken_links: [] },
+    sandbox: null,
+    nebius: { model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", latencyMs: 320, tokensPerSec: 120, simulated: false, fallback: false },
+  },
+  // Turn 4: compare_unreachable carrying previous audit.ok=true while current probe_ok=false
+  {
+    reply: "Compare failed",
+    intent: "compare_unreachable",
+    audit: { ok: true, score: 92, final_url: "https://good.example/", status_code: 200, ttfb_ms: 55, tls: { days_remaining: 90 }, security_headers: { hsts: true }, broken_links: [] },
+    sandbox: { provider: "luxor_sandbox", sandbox_id: "sb_cmp_fail", vm_duration_ms: 39, exit_code: 0, simulated: false, probe_ok: false },
+    nebius: null,
+  },
+  // Turn 5: local_fallback
+  {
+    reply: "Score 85/100",
+    intent: "audit",
+    audit: { ok: true, score: 85, final_url: "https://fallback.example/", status_code: 200, ttfb_ms: 70, tls: { days_remaining: 60 }, security_headers: {}, broken_links: [] },
+    sandbox: { provider: "local_fallback", sandbox_id: "local-subprocess", vm_duration_ms: 21, exit_code: 0, simulated: true, probe_ok: true },
+    nebius: { model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", latencyMs: 500, tokensPerSec: 110, simulated: false, fallback: false },
+  },
+];
+
+let healthState = { ok: true, uptime_s: 1, components: { nebius_configured: true, nebius_model: "ds", luxor_configured: true, luxor_live_verified: false, linq_configured: true, linq_inbound_verified: false } };
+
+const sandboxCtx = {
+  console,
+  encodeURIComponent,
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+  },
+  window: { crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } } },
+  crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } },
+  document: {
+    getElementById: id => elements[id] || (elements[id] = makeEl(id)),
+    createElement: tag => makeEl(tag),
+    createTextNode: txt => ({ textContent: String(txt) }),
+  },
+  fetch: async (url) => {
+    if (url === "/api/brain") {
+      const next = brainQueue.shift();
+      if (next.intent === "audit" && next.sandbox && next.sandbox.provider === "luxor_sandbox" && !next.sandbox.simulated && next.sandbox.probe_ok) {
+        healthState = { ...healthState, components: { ...healthState.components, luxor_live_verified: true } };
+      } else if (next.sandbox && next.sandbox.provider === "local_fallback") {
+        healthState = { ...healthState, components: { ...healthState.components, luxor_live_verified: false } };
+      }
+      return { json: async () => next };
+    }
+    if (String(url).startsWith("/api/turns")) return { json: async () => ({ turns: [] }) };
+    if (url === "/api/health") return { json: async () => healthState };
+    throw new Error("Unexpected URL: " + url);
+  },
+};
+
+vm.runInNewContext(pageScript, sandboxCtx);
+
+(async () => {
+  const assert = (cond, msg) => { if (!cond) throw new Error("UI Assertion Failed: " + msg); };
+  const snap = () => ({
+    lxTitle: elements["lx-title"].textContent,
+    lxIdLbl: elements["lx-id-label"].textContent,
+    lxDurLbl: elements["lx-dur-label"].textContent,
+    lxProv: elements["lx-prov"].textContent,
+    lxId: elements["lx-id"].textContent,
+    lxDur: elements["lx-dur"].textContent,
+    lxExit: elements["lx-exit"].textContent,
+    pill: elements["sandbox-pill"].textContent,
+    nbMode: elements["nb-mode"].textContent,
+  });
+
+  // 1. Zero-exit ok=false must NOT promote Luxor receipt
+  elements["msg-input"].value = "https://bad.example";
+  await sandboxCtx.submitBrain();
+  let s1 = snap();
+  assert(s1.lxTitle === "Probe Execution Receipt", "t1 title=" + s1.lxTitle);
+  assert(s1.lxIdLbl === "runner_id" && s1.lxDurLbl === "probe_duration_ms", "t1 labels");
+  assert(s1.nbMode === "none", "t1 nbMode=" + s1.nbMode);
+
+  // 2. Live Luxor ok=true promotes receipt + health pill updates via loadHealth()
+  elements["msg-input"].value = "https://good.example";
+  await sandboxCtx.submitBrain();
+  let s2 = snap();
+  assert(s2.lxTitle === "Luxor Sandbox Receipt", "t2 title=" + s2.lxTitle);
+  assert(s2.lxIdLbl === "sandbox_id" && s2.lxDurLbl === "vm_duration_ms", "t2 labels");
+  assert(s2.lxProv === "luxor_sandbox" && s2.lxId === "sb_live_1", "t2 prov/id");
+  assert(s2.pill === "Luxor Linux Sandbox (Live)", "t2 pill=" + s2.pill);
+  assert(s2.nbMode === "live", "t2 nbMode=" + s2.nbMode);
+
+  // 3. FIX clears stale Luxor receipt fields & resets labels
+  elements["msg-input"].value = "FIX";
+  await sandboxCtx.submitBrain();
+  let s3 = snap();
+  assert(s3.lxTitle === "Probe Execution Receipt", "t3 title=" + s3.lxTitle);
+  assert(s3.lxIdLbl === "runner_id" && s3.lxDurLbl === "probe_duration_ms", "t3 labels");
+  assert(s3.lxProv === "-" && s3.lxId === "-" && s3.lxDur === "-" && s3.lxExit === "-", "t3 cleared=" + JSON.stringify(s3));
+
+  // 4. compare_unreachable with probe_ok=false must NOT promote even though previous audit is ok=true
+  elements["msg-input"].value = "COMPARE https://broken.example";
+  await sandboxCtx.submitBrain();
+  let s4 = snap();
+  assert(s4.lxTitle === "Probe Execution Receipt", "t4 title=" + s4.lxTitle);
+  assert(s4.nbMode === "none", "t4 nbMode=" + s4.nbMode);
+
+  // 5. Fallback refreshes receipt and top #sandbox-pill back to pending
+  elements["msg-input"].value = "https://fallback.example";
+  await sandboxCtx.submitBrain();
+  let s5 = snap();
+  assert(s5.lxTitle === "Probe Execution Receipt", "t5 title=" + s5.lxTitle);
+  assert(s5.lxProv === "local_fallback", "t5 prov=" + s5.lxProv);
+  assert(s5.pill === "Luxor Key Set (Pending Verified VM Run)", "t5 pill=" + s5.pill);
+
+  console.log("UI_REGRESSION_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        input=page_script,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "UI_REGRESSION_OK" in proc.stdout
+
+
+def test_transient_429_sqlite_contention_recovers_via_fenced_release_not_stuck_sending(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    send_calls = 0
+    writer_locked = threading.Event()
+    release_writer = threading.Event()
+
+    def hold_writer():
+        conn = sqlite3.connect(cfg.db_path, timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            writer_locked.set()
+            release_writer.wait(timeout=3.0)
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5, idempotency_key=None):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            t = threading.Thread(target=hold_writer, daemon=True)
+            t.start()
+            assert writer_locked.wait(timeout=1.0)
+            return {"sent": False, "status_code": 429, "transient": True, "ambiguous": False, "body": "rate limited"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
+
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    # Also test explicit OperationalError on first sync release attempt -> _schedule_transient_release recovers
+    orig_release = app.state.store.release_delivery_transient
+    fail_once = [True]
+
+    def flaky_release(*args, **kwargs):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise sqlite3.OperationalError("simulated transient sqlite lock")
+        return orig_release(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "release_delivery_transient", flaky_release)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_429_cont",
+        "direction": "inbound",
+        "chat": {"id": "chat_429_cont", "is_group": False},
+        "sender_handle": {"handle": "+14155550199"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_429_cont_1", now, raw)
+
+    with TestClient(app) as client:
+        # 1. Linq 429 coincides with SQLite contention + OperationalError: bounded 503 returns promptly
+        r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r1.status_code == 503
+        release_writer.set()
+
+        # 2. Scheduled lease-fenced release transitions row out of terminal 'sending' to 'failed_transient'
+        deadline_w = time.monotonic() + 2.0
+        row = None
+        while time.monotonic() < deadline_w:
+            row = app.state.store.get_delivery("wh_429_cont_1")
+            if row and row["status"] == "failed_transient":
+                break
+            time.sleep(0.05)
+        assert row is not None and row["status"] == "failed_transient"
+
+        # Wrong lease_token cannot release or clobber active/delivered rows
+        assert orig_release("wh_429_cont_1", lease_token="wrong_tok") is False
+
+        # 3. Legitimate Linq retry delivers cleanly once and reaches 'delivered'
+        r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+        assert r2.status_code == 200
+        assert send_calls == 2
+        assert app.state.store.get_delivery("wh_429_cont_1")["status"] == "delivered"
+        assert orig_release("wh_429_cont_1", lease_token=app.state.store.get_delivery("wh_429_cont_1")["lease_token"]) is False
 
 
 

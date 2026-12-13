@@ -40,7 +40,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.13"
+APP_VERSION = "1.2.14"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 MAX_WEBHOOK_BODY_BYTES = 262_144
 MAX_BRAIN_BODY_BYTES = 65_536
@@ -372,19 +372,43 @@ def create_app(
         except RuntimeError:
             return {"scheduled": False, "reason": "no_running_loop"}
 
-    def _schedule_claim_reconcile(wh_id: str, token: str) -> None:
-        async def _reconcile() -> None:
-            try:
-                await asyncio.to_thread(store.clear_delivery_claim, wh_id, lease_token=token)
-            except (asyncio.CancelledError, Exception):
-                pass
+    def _schedule_bg_reconcile(fn: Any) -> None:
+        async def _runner() -> None:
+            for delay in (0.0, 0.05, 0.1, 0.2, 0.4, 0.8):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    await asyncio.to_thread(fn)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
 
         try:
-            task = asyncio.create_task(_reconcile())
+            task = asyncio.create_task(_runner())
             app.state.bg_tasks.add(task)
             task.add_done_callback(app.state.bg_tasks.discard)
         except RuntimeError:
             pass
+
+    def _schedule_claim_reconcile(wh_id: str, token: str) -> None:
+        _schedule_bg_reconcile(lambda: store.clear_delivery_claim(wh_id, lease_token=token))
+
+    def _schedule_transient_release(
+        wh_id: str,
+        token: str,
+        reply_val: str | None,
+        intent_val: str | None,
+    ) -> None:
+        _schedule_bg_reconcile(
+            lambda: store.release_delivery_transient(
+                wh_id,
+                lease_token=token,
+                reply_text=reply_val,
+                intent=intent_val,
+            )
+        )
 
     @app.post("/webhooks/linq")
     async def linq_webhook(request: Request) -> JSONResponse:
@@ -459,6 +483,7 @@ def create_app(
         reply_text = ""
         reply_saved = False
         send_started = False
+        send_confirmed_transient = False
 
         try:
             opt_out_chat = extract_opt_out_chat_id(payload)
@@ -647,16 +672,23 @@ def create_app(
                 }
 
             if send_status.get("transient"):
-                await asyncio.wait_for(
-                    asyncio.to_thread(
-                        store.release_delivery_transient,
-                        webhook_id,
-                        lease_token=lease_token,
-                        reply_text=reply_text,
-                        intent=intent,
-                    ),
-                    timeout=max(FINALIZE_RESERVE, 0.35),
-                )
+                send_confirmed_transient = True
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            store.release_delivery_transient,
+                            webhook_id,
+                            lease_token=lease_token,
+                            reply_text=reply_text,
+                            intent=intent,
+                        ),
+                        timeout=max(FINALIZE_RESERVE, 0.35),
+                    )
+                except asyncio.CancelledError:
+                    _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                    raise
+                except (asyncio.TimeoutError, sqlite3.OperationalError, Exception):
+                    _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
                 raise HTTPException(
                     status_code=503,
                     detail=f"Transient Linq outbound failure (status={send_status.get('status_code')})",
@@ -720,7 +752,9 @@ def create_app(
         except HTTPException:
             raise
         except (asyncio.TimeoutError, sqlite3.OperationalError):
-            if not send_started:
+            if send_confirmed_transient:
+                _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+            elif not send_started:
                 try:
                     if reply_saved:
                         await asyncio.wait_for(
@@ -746,6 +780,9 @@ def create_app(
                     pass
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded")
         except (asyncio.CancelledError, Exception):
+            if send_confirmed_transient:
+                _schedule_transient_release(webhook_id, lease_token, reply_text, intent)
+                raise
             if send_started:
                 # Outbound send may already have been accepted; keep terminal 'sending' state to avoid duplicate resend.
                 raise

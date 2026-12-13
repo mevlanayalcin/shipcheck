@@ -534,6 +534,7 @@ class LuxorSandboxRunner:
                     "vm_duration_ms": dur,
                     "exit_code": 0,
                     "simulated": True,
+                    "probe_ok": bool(isinstance(data, dict) and data.get("ok") is True),
                 },
             }
 
@@ -565,6 +566,7 @@ class LuxorSandboxRunner:
                         "vm_duration_ms": dur,
                         "exit_code": exit_code,
                         "simulated": True,
+                        "probe_ok": bool(isinstance(data, dict) and data.get("ok") is True),
                         "note": fallback_note,
                     },
                 }
@@ -636,6 +638,7 @@ class LuxorSandboxRunner:
                             "vm_duration_ms": dur_res,
                             "exit_code": ec_res,
                             "simulated": False,
+                            "probe_ok": bool(data_res.get("ok") is True),
                         },
                     }
             except (asyncio.TimeoutError, Exception):
@@ -655,6 +658,7 @@ class LuxorSandboxRunner:
                     "vm_duration_ms": dur,
                     "exit_code": exit_code,
                     "simulated": True,
+                    "probe_ok": bool(isinstance(data, dict) and data.get("ok") is True),
                     "note": "Luxor sandbox timed out or failed; fell back to local subprocess probe",
                 },
             }
@@ -670,6 +674,7 @@ class LuxorSandboxRunner:
                 "vm_duration_ms": dur,
                 "exit_code": exit_code,
                 "simulated": True,
+                "probe_ok": bool(isinstance(data, dict) and data.get("ok") is True),
                 "note": "LUXOR_API_KEY not configured",
             },
         }

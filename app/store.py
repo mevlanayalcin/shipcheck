@@ -272,7 +272,7 @@ class Store:
                 with self._connect() as rconn:
                     rconn.execute("BEGIN IMMEDIATE")
                     rcur = rconn.execute(
-                        "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ?",
+                        "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight'",
                         (webhook_id, token),
                     )
                     if rcur.rowcount == 1:
@@ -288,7 +288,7 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             if lease_token is not None:
                 cur = conn.execute(
-                    "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ?",
+                    "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ? AND status = 'in_flight'",
                     (webhook_id, lease_token),
                 )
                 if cur.rowcount != 1:
@@ -319,7 +319,9 @@ class Store:
                     reply_text = COALESCE(?, reply_text),
                     intent = COALESCE(?, intent),
                     updated_at = ?
-                WHERE webhook_id = ? AND lease_token = ?
+                WHERE webhook_id = ?
+                  AND lease_token = ?
+                  AND status IN ('in_flight', 'pending_reply', 'sending', 'failed_transient')
                 """,
                 (reply_text, intent, now_ts, webhook_id, lease_token),
             )

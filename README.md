@@ -1,4 +1,4 @@
-# ShipCheck (v1.2.13 — Operator-Handoff Release)
+# ShipCheck (v1.2.14 — Operator-Handoff Release)
 
 **Test any URL live on the web now for real HTTP/TLS/header/SEO audits & copy-paste fixes in ~8 seconds (physical iPhone iMessage round-trip & Luxor Cloud VM onboarding pending operator completion).**
 
@@ -9,7 +9,7 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.13`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.14`), `POST /api/brain` (`audit`, `FIX`, and `COMPARE`) powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption claims.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly; live Luxor VM path is untested until activated).
@@ -19,7 +19,7 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
 
 1. **Inbound (`POST /webhooks/linq` or `POST /api/brain`):**
    - Enforces streamed body size limits (`256 KB` on `/webhooks/linq`, `64 KB` on `/api/brain`, returning HTTP `413` on oversized payloads) and verifies Standard Webhooks (`whsec_`, `webhook-id`, `webhook-timestamp`, `webhook-signature` with 300s replay guard).
-   - Uses lease-token-fenced SQLite delivery claims (`webhook_deliveries` with `lease_token`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`), cancellation-checked `claim_delivery` + fenced background reconciliation preventing orphaned claims under DB contention, non-blocking `asyncio.to_thread` SQLite calls, atomic opt-out/send barrier (`acquire_send_barrier`), pre-send expiry guard (`MIN_SEND_WINDOW + FINALIZE_RESERVE = 0.55s`), duplicate-safe outbound classification (`429`/pre-send connect errors -> `503` retryable; `5xx` without provider idempotency key -> `ambiguous_timeout` without duplicate resend), `48h` retention including `failed_transient`, and decoupled background telemetry fired only on confirmed `2xx` sends.
+   - Uses lease-token-fenced SQLite delivery claims (`webhook_deliveries` with `lease_token`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`), cancellation-checked `claim_delivery` + fenced pre/post-COMMIT reconciliation preventing orphaned claims under DB contention, non-blocking `asyncio.to_thread` SQLite calls, atomic opt-out/send barrier (`acquire_send_barrier`), pre-send expiry guard (`MIN_SEND_WINDOW + FINALIZE_RESERVE = 0.55s`), duplicate-safe outbound classification (`429`/pre-send connect errors -> `503` retryable with lease-fenced `failed_transient` contention recovery instead of stuck `sending`; `5xx` without provider idempotency key -> `ambiguous_timeout` without duplicate resend), `48h` retention including `failed_transient`, and decoupled background telemetry fired only on confirmed `2xx` sends.
 2. **Sandboxed Probe (`app/luxor_runner.py`):**
    - Validates public URLs and blocks SSRF/private/metadata/non-web-port ranges with IP pinning on redirects.
    - Integrates `luxor-ai` (`1.12.0` installed and verified by mocked-SDK retry/recreate tests, bounded `close_sync` shutdown lifecycle, `max_duration=600` / `idle_timeout_minutes=5`, `allow_inbound=False`, non-blocking daemon isolation, bounded timeout + 60s circuit breaker with concurrent fallback to `local_fallback`, and `ok=True`-gated `luxor_live_verified` server/client UI & per-execution receipt refresh; live VM execution unverified until `LUXOR_API_KEY` is activated by operator), and executes a sanitized local Python subprocess (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`) with internal `6.5s` `probe_deadline`, malformed-link `ValueError` guard, and sanitized error messages.
@@ -27,7 +27,7 @@ Built for **Merry Shipmas 2026** (**Operator-Handoff Release Scope:** Web Brain 
    - Calls `https://api.tokenfactory.nebius.com/v1` with `NEBIUS_MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017` to produce a crisp 3-line iMessage audit or tailored `FIX` / `COMPARE` patches under a strict `<15s` SLA.
    - Reports real `{ model, latencyMs, tokensPerSec }` telemetry on every live call.
 4. **Companion Page (`GET /`):**
-   - Zero login wall, above-the-fold `sms:<LINQ_NUMBER>?&body=START` CTA (honestly gated on `LINQ_INBOUND_VERIFIED`), Web Brain Tester (`POST /api/brain`), Nebius Runtime Badge, dynamic Luxor Sandbox / Probe Execution Receipt, `GET /api/health`, and PII-redacted 5-turn mirror (`GET /api/turns`).
+   - Zero login wall, above-the-fold `sms:<LINQ_NUMBER>?&body=START` CTA (honestly gated on `LINQ_INBOUND_VERIFIED`), Web Brain Tester (`POST /api/brain`), Nebius Runtime Badge, `probe_ok`-gated Luxor Sandbox / Probe Execution Receipt with automatic reset on `FIX`/non-audit turns and per-execution health sync, `GET /api/health`, and PII-redacted 5-turn mirror (`GET /api/turns`).
 
 ## Operator Activation & Rollback Runbook
 

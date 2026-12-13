@@ -238,7 +238,7 @@
         const data = await res.json();
         box.textContent = data.reply || JSON.stringify(data);
         renderNebius(data.nebius);
-        renderLuxor(data.sandbox);
+        renderLuxor(data.sandbox, data.audit, data.intent);
         renderAudit(data.audit);
         loadTurns();
         loadHealth();
@@ -252,11 +252,21 @@
     }
 
     function renderNebius(nb) {
-      if (!nb) return;
-      document.getElementById("nb-model").textContent = nb.model || "-";
-      document.getElementById("nb-lat").textContent = nb.latencyMs ?? "-";
-      document.getElementById("nb-tps").textContent = nb.tokensPerSec ?? "-";
+      const latEl = document.getElementById("nb-lat");
+      const tpsEl = document.getElementById("nb-tps");
       const modeEl = document.getElementById("nb-mode");
+      if (!nb) {
+        if (latEl) latEl.textContent = "-";
+        if (tpsEl) tpsEl.textContent = "-";
+        if (modeEl) {
+          modeEl.textContent = "none";
+          modeEl.className = "";
+        }
+        return;
+      }
+      document.getElementById("nb-model").textContent = nb.model || "-";
+      latEl.textContent = nb.latencyMs ?? "-";
+      tpsEl.textContent = nb.tokensPerSec ?? "-";
       if (nb.simulated) {
         modeEl.textContent = "simulated (key missing)";
         modeEl.className = "status-sim";
@@ -269,12 +279,24 @@
       }
     }
 
-    function renderLuxor(sb) {
-      if (!sb) return;
-      const isLiveLuxor = sb.provider === "luxor_sandbox" && sb.simulated === false;
+    function renderLuxor(sb, audit, intent) {
       const titleEl = document.getElementById("lx-title");
       const idLbl = document.getElementById("lx-id-label");
       const durLbl = document.getElementById("lx-dur-label");
+      if (!sb) {
+        if (titleEl) titleEl.textContent = "Probe Execution Receipt";
+        if (idLbl) idLbl.textContent = "runner_id";
+        if (durLbl) durLbl.textContent = "probe_duration_ms";
+        document.getElementById("lx-prov").textContent = "-";
+        document.getElementById("lx-id").textContent = "-";
+        document.getElementById("lx-dur").textContent = "-";
+        document.getElementById("lx-exit").textContent = "-";
+        return;
+      }
+      const probeOk = typeof sb.probe_ok === "boolean"
+        ? sb.probe_ok
+        : Boolean(audit && audit.ok === true && intent !== "compare_unreachable");
+      const isLiveLuxor = sb.provider === "luxor_sandbox" && sb.simulated === false && probeOk === true;
       if (titleEl) titleEl.textContent = isLiveLuxor ? "Luxor Sandbox Receipt" : "Probe Execution Receipt";
       if (idLbl) idLbl.textContent = isLiveLuxor ? "sandbox_id" : "runner_id";
       if (durLbl) durLbl.textContent = isLiveLuxor ? "vm_duration_ms" : "probe_duration_ms";
