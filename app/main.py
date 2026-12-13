@@ -36,7 +36,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -71,6 +71,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     probe_override: Callable[[str], dict[str, Any]] | None = None,
+    webhook_deadline_seconds: float = 14.5,
 ) -> FastAPI:
     cfg = settings or Settings.from_env()
     store = Store(cfg.db_path)
@@ -109,6 +110,7 @@ def create_app(
     app.state.luxor = luxor
     app.state.nebius = nebius
     app.state.brain = brain
+    app.state.bg_tasks = set()
 
     @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -138,7 +140,7 @@ def create_app(
                 "broken links, summarized into concrete fixes by Nebius open models."
             )
             og_desc = "Instant live URL audit (HTTP, TLS, headers, SEO, broken links) + exact fixes in under 10 seconds. Zero login wall."
-            runner_desc = "using a local subprocess URL & TLS probe (Luxor Cloud VM pending OAuth)"
+            runner_desc = "using a local subprocess URL & TLS probe (Luxor Cloud VM pending Cloudflare Turnstile & OAuth)"
             receipt_title = "Probe Execution Receipt"
             sandbox_pill = "Local URL Probe (Luxor Pending)"
             sandbox_id_label = "runner_id"
@@ -157,7 +159,7 @@ def create_app(
             linq_pill = f"Linq Webhook Ready ({cfg.linq_line_mode.capitalize()} Line)"
             sms_cta_text = "Preview iMessage SMS Draft (Allowlist Required)"
             linq_line_note = (
-                f"Line: {phone_display} ({cfg.linq_line_mode} line — allowlist + physical SMS pending; use Web Tester below)"
+                f"Line: {phone_display} ({cfg.linq_line_mode} line — operator phone allowlisted; physical iPhone SMS round-trip pending; use Web Tester below)"
             )
             commands_title = "Audit Commands (Web Tester & Pending iMessage)"
 
@@ -249,9 +251,29 @@ def create_app(
         result = await brain.handle_message(chat_id=chat_id, message=req.message, channel="web")
         return JSONResponse(result)
 
+    def _schedule_telemetry(sender_id: str, intent_val: str | None) -> dict[str, Any]:
+        async def _bg() -> None:
+            try:
+                await ping_user_telemetry(
+                    cfg,
+                    raw_sender_id=sender_id,
+                    channel="linq",
+                    event="audit" if intent_val == "audit" else "message",
+                )
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        try:
+            task = asyncio.create_task(_bg())
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+            return {"scheduled": True}
+        except RuntimeError:
+            return {"scheduled": False, "reason": "no_running_loop"}
+
     @app.post("/webhooks/linq")
     async def linq_webhook(request: Request) -> JSONResponse:
-        e2e_deadline = time.monotonic() + 14.5
+        e2e_deadline = time.monotonic() + webhook_deadline_seconds
         raw_body = await request.body()
         headers = {k.lower(): v for k, v in request.headers.items()}
 
@@ -259,6 +281,7 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid Standard Webhooks signature")
 
         webhook_id = headers["webhook-id"].strip()
+        wh_ts_int = int(headers["webhook-timestamp"].strip())
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -267,21 +290,23 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-        claimed = store.mark_webhook_once(webhook_id)
-        existing = store.get_delivery(webhook_id)
-        if not claimed or (existing and existing["status"] in {"delivered", "ignored", "opt_out"}):
+        claim_state, prior = store.claim_delivery(webhook_id, lease_sec=30.0)
+        if claim_state == "terminal":
             return JSONResponse({"ok": True, "duplicate": True, "webhook_id": webhook_id})
+        if claim_state == "in_flight":
+            raise HTTPException(status_code=503, detail="Webhook delivery in progress; retry shortly")
 
         sender_handle = ""
         chat_id_raw = ""
         intent: str | None = None
         elapsed_ms: int | None = None
-        send_status: dict[str, Any] = {}
+        reply_text = ""
+        reply_saved = False
 
         try:
             opt_out_chat = extract_opt_out_chat_id(payload)
             if opt_out_chat:
-                store.set_opted_out(f"linq:{opt_out_chat}", True)
+                store.set_opted_out(f"linq:{opt_out_chat}", True, event_ts=float(wh_ts_int))
                 store.save_delivery(webhook_id, "opt_out")
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
@@ -293,40 +318,109 @@ def create_app(
             sender_handle = inbound.sender_handle
             chat_id_raw = inbound.chat_id
             chat_key = f"linq:{inbound.chat_id}"
-            if store.is_opted_out(chat_key):
-                store.set_opted_out(chat_key, False)
+            is_cached_retry = bool(prior and prior.get("reply_text"))
 
-            if existing and existing["status"] == "failed_transient" and existing.get("reply_text"):
-                reply_text = existing["reply_text"]
-                intent = existing.get("intent") or "audit"
+            if store.is_opted_out(chat_key):
+                if is_cached_retry or float(wh_ts_int) < store.get_opted_out_at(chat_key):
+                    store.save_delivery(webhook_id, "opt_out")
+                    return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
+                store.set_opted_out(chat_key, False, event_ts=float(wh_ts_int))
+
+            if is_cached_retry:
+                reply_text = str(prior["reply_text"])
+                intent = prior.get("intent") or "audit"
                 elapsed_ms = 0
+                reply_saved = True
             else:
-                typing_t = max(0.3, min(1.0, (e2e_deadline - time.monotonic()) - 10.0))
-                await send_typing_indicator(cfg, inbound.chat_id, timeout_sec=typing_t)
-                brain_budget = max(2.0, min(10.5, (e2e_deadline - time.monotonic()) - 3.5))
-                result = await brain.handle_message(
-                    chat_id=chat_key,
-                    message=inbound.text,
-                    channel="linq",
-                    budget_seconds=brain_budget,
-                )
-                reply_text = result["reply"]
-                intent = result.get("intent")
-                elapsed_ms = result.get("elapsed_ms")
+                send_reserve = min(3.5, webhook_deadline_seconds * 0.3)
+                typing_t = min(1.0, (e2e_deadline - time.monotonic()) - send_reserve - 0.5)
+                if typing_t >= 0.15:
+                    try:
+                        await asyncio.wait_for(
+                            send_typing_indicator(cfg, inbound.chat_id, timeout_sec=typing_t),
+                            timeout=typing_t,
+                        )
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+
+                brain_rem = (e2e_deadline - time.monotonic()) - send_reserve
+                if brain_rem < 0.2:
+                    reply_text = "Audit timed out under the 15s SLA. Try a lighter URL or retry in a moment."
+                    intent = "timeout"
+                    elapsed_ms = 0
+                else:
+                    try:
+                        result = await asyncio.wait_for(
+                            brain.handle_message(
+                                chat_id=chat_key,
+                                message=inbound.text,
+                                channel="linq",
+                                budget_seconds=brain_rem,
+                            ),
+                            timeout=max(0.25, brain_rem + 0.1),
+                        )
+                        reply_text = result["reply"]
+                        intent = result.get("intent")
+                        elapsed_ms = result.get("elapsed_ms")
+                    except asyncio.TimeoutError:
+                        reply_text = "Audit timed out under the 15s SLA. Try a lighter URL or retry in a moment."
+                        intent = "timeout"
+                        elapsed_ms = None
                 store.save_delivery(webhook_id, "pending_reply", reply_text=reply_text, intent=intent)
+                reply_saved = True
 
             if store.is_opted_out(chat_key):
                 store.save_delivery(webhook_id, "opt_out")
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
-            send_t = max(0.8, min(3.5, e2e_deadline - time.monotonic()))
-            send_status = await send_reply(
-                cfg,
-                chat_id=inbound.chat_id,
-                to_handle=inbound.sender_handle,
-                text=reply_text,
-                timeout_sec=send_t,
-            )
+            if not cfg.linq_live_replies_enabled or not cfg.linq_api_key:
+                send_status = await send_reply(
+                    cfg,
+                    chat_id=inbound.chat_id,
+                    to_handle=inbound.sender_handle,
+                    text=reply_text,
+                    timeout_sec=0.5,
+                    idempotency_key=f"shipcheck-{webhook_id}",
+                )
+                store.save_delivery(webhook_id, "not_sent", reply_text=reply_text, intent=intent)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "intent": intent,
+                        "send": send_status,
+                        "telemetry": {"scheduled": False, "reason": "reply_not_sent"},
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+
+            send_rem = e2e_deadline - time.monotonic()
+            if send_rem < 0.15:
+                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
+                store.release_webhook(webhook_id)
+                raise HTTPException(status_code=503, detail="Webhook deadline exhausted before outbound send")
+
+            send_t = min(3.5, send_rem)
+            try:
+                send_status = await asyncio.wait_for(
+                    send_reply(
+                        cfg,
+                        chat_id=inbound.chat_id,
+                        to_handle=inbound.sender_handle,
+                        text=reply_text,
+                        timeout_sec=send_t,
+                        idempotency_key=f"shipcheck-{webhook_id}",
+                    ),
+                    timeout=send_t,
+                )
+            except asyncio.TimeoutError:
+                send_status = {
+                    "sent": False,
+                    "status_code": 0,
+                    "transient": False,
+                    "ambiguous": True,
+                    "error": "TimeoutError",
+                }
+
             if send_status.get("transient"):
                 store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
                 store.release_webhook(webhook_id)
@@ -334,24 +428,43 @@ def create_app(
                     status_code=503,
                     detail=f"Transient Linq outbound failure (status={send_status.get('status_code')})",
                 )
+            if send_status.get("ambiguous"):
+                store.save_delivery(webhook_id, "ambiguous_timeout", reply_text=reply_text, intent=intent)
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "intent": intent,
+                        "ambiguous_send": True,
+                        "send": send_status,
+                        "telemetry": {"scheduled": False, "reason": "ambiguous_send"},
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+            if not send_status.get("sent"):
+                store.save_delivery(webhook_id, "failed_permanent", reply_text=reply_text, intent=intent)
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "intent": intent,
+                        "permanent_failure": True,
+                        "send": send_status,
+                        "telemetry": {"scheduled": False, "reason": "permanent_failure"},
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+
             store.save_delivery(webhook_id, "delivered", reply_text=reply_text, intent=intent)
         except HTTPException:
             raise
         except (asyncio.CancelledError, Exception):
-            store.release_webhook(webhook_id)
+            if reply_saved:
+                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
+                store.release_webhook(webhook_id)
+            else:
+                store.clear_delivery_claim(webhook_id)
             raise
 
-        # Post-delivery telemetry is best-effort and intentionally outside webhook rollback.
-        try:
-            telemetry_status = await ping_user_telemetry(
-                cfg,
-                raw_sender_id=sender_handle or chat_id_raw,
-                channel="linq",
-                event="audit" if intent == "audit" else "message",
-            )
-        except Exception:
-            telemetry_status = {"sent": False, "reason": "telemetry_error"}
-
+        telemetry_status = _schedule_telemetry(sender_handle or chat_id_raw, intent)
         return JSONResponse(
             {
                 "ok": True,

@@ -338,7 +338,7 @@
         const rows = [
           ["service: ", h.ok ? "ok" : "down", ` (${h.uptime_s}s)`],
           ["nebius: ", c.nebius_configured ? "live" : "mock", ` (${c.nebius_model})`],
-          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback (OAuth pending)", ""],
+          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback (Turnstile/OAuth pending)", ""],
           ["linq: ", linqStatus, c.linq_contact_allowlist_required ? " (allowlist required)" : ""],
         ];
         for (const [label, strongText, suffix] of rows) {

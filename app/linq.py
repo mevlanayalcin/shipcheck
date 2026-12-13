@@ -188,20 +188,23 @@ async def send_reply(
     to_handle: str,
     text: str,
     timeout_sec: float = 3.5,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Send reply via Linq Partner API v3 when LINQ_LIVE_REPLIES_ENABLED=true."""
     if not settings.linq_live_replies_enabled:
-        return {"sent": False, "transient": False, "reason": "LINQ_LIVE_REPLIES_ENABLED=false"}
+        return {"sent": False, "transient": False, "ambiguous": False, "reason": "LINQ_LIVE_REPLIES_ENABLED=false"}
     if not settings.linq_api_key:
-        return {"sent": False, "transient": False, "reason": "LINQ_API_KEY not configured"}
+        return {"sent": False, "transient": False, "ambiguous": False, "reason": "LINQ_API_KEY not configured"}
 
     headers = {
         "Authorization": f"Bearer {settings.linq_api_key}",
         "Content-Type": "application/json",
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     body = {"message": {"parts": [{"type": "text", "value": text}]}}
     try:
-        async with httpx.AsyncClient(timeout=max(0.5, timeout_sec)) as client:
+        async with httpx.AsyncClient(timeout=max(0.2, timeout_sec)) as client:
             if chat_id:
                 resp = await client.post(
                     f"{settings.linq_api_base_url}/chats/{chat_id}/messages",
@@ -214,12 +217,15 @@ async def send_reply(
                     headers=headers,
                     json={"to": [to_handle], **body},
                 )
-    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-        return {"sent": False, "status_code": 0, "transient": True, "error": type(exc).__name__}
+    except httpx.ConnectError as exc:
+        return {"sent": False, "status_code": 0, "transient": True, "ambiguous": False, "error": type(exc).__name__}
+    except (httpx.TimeoutException, asyncio.TimeoutError, httpx.HTTPError) as exc:
+        return {"sent": False, "status_code": 0, "transient": False, "ambiguous": True, "error": type(exc).__name__}
 
     return {
         "sent": resp.status_code < 400,
         "status_code": resp.status_code,
         "transient": resp.status_code == 429 or resp.status_code >= 500,
+        "ambiguous": False,
         "body": resp.text[:300],
     }

@@ -11,6 +11,16 @@ from typing import Any
 from .redact import redact_pii
 
 
+TERMINAL_DELIVERY_STATUSES = {
+    "delivered",
+    "ignored",
+    "opt_out",
+    "failed_permanent",
+    "not_sent",
+    "ambiguous_timeout",
+}
+
+
 class Store:
     """Thread-safe SQLite store for ShipCheck."""
 
@@ -61,6 +71,7 @@ class Store:
             for alter in (
                 "ALTER TABLE turns ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE chats ADD COLUMN opted_out INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE chats ADD COLUMN opted_out_at REAL NOT NULL DEFAULT 0",
             ):
                 try:
                     conn.execute(alter)
@@ -134,23 +145,105 @@ class Store:
                 "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT webhook_id FROM webhook_deliveries ORDER BY updated_at DESC LIMIT -1 OFFSET 2000)"
             )
 
+    def claim_delivery(
+        self,
+        webhook_id: str,
+        *,
+        lease_sec: float = 30.0,
+        now: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim or reclaim a webhook delivery lease inside SQLite."""
+        if not webhook_id:
+            return "terminal", None
+        now_ts = time.time() if now is None else float(now)
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT webhook_id, status, reply_text, intent, updated_at FROM webhook_deliveries WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()
+            prior = (
+                {
+                    "webhook_id": row["webhook_id"],
+                    "status": row["status"],
+                    "reply_text": row["reply_text"],
+                    "intent": row["intent"],
+                    "updated_at": row["updated_at"],
+                }
+                if row
+                else None
+            )
+            if prior and prior["status"] in TERMINAL_DELIVERY_STATUSES:
+                return "terminal", prior
+            if prior and prior["status"] in {"in_flight", "pending_reply"} and (now_ts - prior["updated_at"]) < lease_sec:
+                return "in_flight", prior
+            conn.execute(
+                """
+                INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at)
+                VALUES (?, 'in_flight', NULL, NULL, ?)
+                ON CONFLICT(webhook_id) DO UPDATE SET
+                    status = 'in_flight',
+                    updated_at = excluded.updated_at
+                """,
+                (webhook_id, now_ts),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
+                (webhook_id, now_ts),
+            )
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT webhook_id FROM webhook_deliveries ORDER BY updated_at DESC LIMIT -1 OFFSET 2000)"
+            )
+            return "claimed", prior
+
+    def clear_delivery_claim(self, webhook_id: str) -> None:
+        """Clear both webhook claim and delivery row on pre-reply crash."""
+        if not webhook_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM webhook_deliveries WHERE webhook_id = ?", (webhook_id,))
+            conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+
     def is_opted_out(self, chat_id: str) -> bool:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT opted_out FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
         return bool(row and row["opted_out"])
 
-    def set_opted_out(self, chat_id: str, opted_out: bool) -> None:
+    def get_opted_out_at(self, chat_id: str) -> float:
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO chats (chat_id, history_json, opted_out, updated_at)
-                VALUES (?, '[]', ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    opted_out = excluded.opted_out,
-                    updated_at = excluded.updated_at
-                """,
-                (chat_id, 1 if opted_out else 0, time.time()),
-            )
+            row = conn.execute("SELECT opted_out_at FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return float(row["opted_out_at"]) if row and row["opted_out_at"] is not None else 0.0
+
+    def set_opted_out(self, chat_id: str, opted_out: bool, *, event_ts: float | None = None) -> None:
+        ts_val = float(event_ts) if event_ts is not None else time.time()
+        with self._lock, self._connect() as conn:
+            if opted_out:
+                conn.execute(
+                    """
+                    INSERT INTO chats (chat_id, history_json, opted_out, opted_out_at, updated_at)
+                    VALUES (?, '[]', 1, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        opted_out = 1,
+                        opted_out_at = MAX(chats.opted_out_at, excluded.opted_out_at),
+                        updated_at = excluded.updated_at
+                    """,
+                    (chat_id, ts_val, time.time()),
+                )
+            else:
+                row = conn.execute("SELECT opted_out_at FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+                prev_ts = float(row["opted_out_at"]) if row and row["opted_out_at"] is not None else 0.0
+                if event_ts is not None and event_ts < prev_ts:
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO chats (chat_id, history_json, opted_out, opted_out_at, updated_at)
+                    VALUES (?, '[]', 0, 0, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        opted_out = 0,
+                        updated_at = excluded.updated_at
+                    """,
+                    (chat_id, time.time()),
+                )
 
     def get_chat_state(self, chat_id: str) -> dict[str, Any]:
         with self._lock, self._connect() as conn:

@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.4"
+    assert r_health.json()["version"] == "1.2.5"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -561,7 +561,7 @@ def test_opt_out_case_insensitive_and_persisted(tmp_path):
         assert r.json()["opt_out"] is True
         assert app.state.store.is_opted_out("linq:chat_opt_1") is True
 
-    # Subsequent non-opt-out inbound clears opt-out per Linq specification
+    # Subsequent non-opt-out inbound re-enables conversation in local chat store
     back_in = json.dumps({
         "event_type": "message.received",
         "id": "msg_back_in",
@@ -1022,13 +1022,16 @@ def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_
     client = TestClient(app)
 
     send_calls = 0
+    tel_calls = 0
 
     async def fake_send(*args, **kwargs):
         nonlocal send_calls
         send_calls += 1
-        return {"sent": True, "status_code": 200, "transient": False, "body": "{}"}
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
 
     async def cancel_telemetry(*args, **kwargs):
+        nonlocal tel_calls
+        tel_calls += 1
         raise asyncio.CancelledError()
 
     monkeypatch.setattr("app.main.send_reply", fake_send)
@@ -1045,10 +1048,10 @@ def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_
     }).encode("utf-8")
     hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_tel_cancel", now, raw)
 
-    import concurrent.futures
-
-    with pytest.raises((asyncio.CancelledError, concurrent.futures.CancelledError)):
-        client.post("/webhooks/linq", content=raw, headers=hdrs)
+    # Decoupled telemetry cancellation after send succeeds must NOT fail or roll back webhook receipt
+    r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r1.status_code == 200
+    assert r1.json()["telemetry"]["scheduled"] is True
     assert send_calls == 1
     assert app.state.store.get_delivery("wh_tel_cancel")["status"] == "delivered"
 
@@ -1060,41 +1063,51 @@ def test_telemetry_cancellation_after_delivery_never_causes_duplicate_reply(tmp_
 
 def test_webhook_enforces_end_to_end_15s_budget_across_typing_brain_and_send(tmp_path, monkeypatch):
     cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
-    app = create_app(cfg, probe_override=_fake_probe)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=1.6)
     client = TestClient(app)
 
     observed = {}
 
-    async def fake_typing(settings, chat_id, *, timeout_sec=1.0):
+    async def slow_typing(settings, chat_id, *, timeout_sec=1.0):
         observed["typing_t"] = timeout_sec
+        await asyncio.sleep(0.35)
 
-    async def fake_handle(*, chat_id, message, channel="web", budget_seconds=13.5):
+    async def slow_handle(*, chat_id, message, channel="web", budget_seconds=13.5):
         observed["brain_budget"] = budget_seconds
-        return {"reply": "Score 90/100", "intent": "audit", "elapsed_ms": 100}
+        await asyncio.sleep(0.55)
+        return {"reply": "Score 90/100", "intent": "audit", "elapsed_ms": 550}
 
-    async def fake_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5):
+    async def slow_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5, idempotency_key=None):
         observed["send_t"] = timeout_sec
-        return {"sent": True, "status_code": 200, "transient": False, "body": "{}"}
+        await asyncio.sleep(1.8)
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False, "body": "{}"}
 
-    monkeypatch.setattr("app.main.send_typing_indicator", fake_typing)
-    monkeypatch.setattr(app.state.brain, "handle_message", fake_handle)
-    monkeypatch.setattr("app.main.send_reply", fake_send)
+    monkeypatch.setattr("app.main.send_typing_indicator", slow_typing)
+    monkeypatch.setattr(app.state.brain, "handle_message", slow_handle)
+    monkeypatch.setattr("app.main.send_reply", slow_send)
 
     now = int(time.time())
     raw = json.dumps({
         "event_type": "message.received",
-        "id": "msg_budget_15s",
+        "id": "msg_budget_wall",
         "direction": "inbound",
-        "chat": {"id": "chat_budget_15s", "is_group": False},
+        "chat": {"id": "chat_budget_wall", "is_group": False},
         "sender_handle": {"handle": "+14155550188"},
         "parts": [{"type": "text", "value": "https://demo.example.com"}],
     }).encode("utf-8")
-    resp = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_budget_1", now, raw))
+
+    t0 = time.perf_counter()
+    resp = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_budget_wall", now, raw))
+    wall_elapsed = time.perf_counter() - t0
+
+    assert wall_elapsed < 2.1
+    assert observed["typing_t"] < 1.0
+    assert observed["brain_budget"] < 1.0
+    assert observed["send_t"] < 0.9
+    # Slow send exceeded remaining deadline -> cleanly recorded as ambiguous_timeout instead of overrunning SLA
     assert resp.status_code == 200
-    assert observed["typing_t"] <= 1.0
-    assert observed["brain_budget"] <= 10.5
-    assert observed["send_t"] <= 3.5
-    assert (observed["typing_t"] + observed["brain_budget"] + observed["send_t"]) <= 15.0
+    assert resp.json()["ambiguous_send"] is True
+    assert app.state.store.get_delivery("wh_budget_wall")["status"] == "ambiguous_timeout"
 
 
 def test_deterministic_fix_summary_lists_all_missing_headers_no_truncation():
@@ -1154,6 +1167,188 @@ def test_deterministic_audit_summary_reports_no_https_and_tls_error_accurately()
     })
     assert "TLS error (cert expired)" in tls_err
     assert "TLS ok" not in tls_err
+
+
+def test_webhook_stale_lease_reclaimed_and_active_inflight_returns_503(tmp_path):
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=False)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+    now = int(time.time())
+
+    # 1. Active in_flight claim (<30s) returns 503 instead of false 200 duplicate
+    state, _ = app.state.store.claim_delivery("wh_active_lease", lease_sec=30.0, now=float(now))
+    assert state == "claimed"
+    raw_active = json.dumps({
+        "event_type": "message.received", "id": "msg_act", "direction": "inbound",
+        "chat": {"id": "chat_lease_1", "is_group": False},
+        "sender_handle": {"handle": "+14155550111"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    r_act = client.post("/webhooks/linq", content=raw_active, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_active_lease", now, raw_active))
+    assert r_act.status_code == 503
+
+    # 2. Stale crashed claim (>=30s old) is reclaimed cleanly and processed
+    stale_ts = time.time() - 45.0
+    st2, _ = app.state.store.claim_delivery("wh_stale_lease", lease_sec=30.0, now=stale_ts)
+    assert st2 == "claimed"
+    raw_stale = json.dumps({
+        "event_type": "message.received", "id": "msg_stale", "direction": "inbound",
+        "chat": {"id": "chat_lease_2", "is_group": False},
+        "sender_handle": {"handle": "+14155550112"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    r_stale = client.post("/webhooks/linq", content=raw_stale, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_stale_lease", now, raw_stale))
+    assert r_stale.status_code == 200
+    assert r_stale.json()["intent"] == "start"
+    assert app.state.store.get_delivery("wh_stale_lease")["status"] == "not_sent"
+
+
+def test_webhook_ambiguous_timeout_prevents_duplicate_resend(tmp_path, monkeypatch):
+    import httpx
+
+    send_attempts = 0
+    seen_idem_keys = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            nonlocal send_attempts
+            if "/typing" in url:
+                return SimpleNamespace(status_code=200, text="{}")
+            send_attempts += 1
+            seen_idem_keys.append((kwargs.get("headers") or {}).get("Idempotency-Key"))
+            raise httpx.ReadTimeout("timed out after Linq may have accepted")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received", "id": "msg_ambig", "direction": "inbound",
+        "chat": {"id": "chat_ambig", "is_group": False},
+        "sender_handle": {"handle": "+14155550123"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_ambig_1", now, raw)
+
+    r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r1.status_code == 200
+    assert r1.json()["ok"] is False
+    assert r1.json()["ambiguous_send"] is True
+    assert r1.json()["telemetry"]["scheduled"] is False
+    assert seen_idem_keys == ["shipcheck-wh_ambig_1"]
+    assert app.state.store.get_delivery("wh_ambig_1")["status"] == "ambiguous_timeout"
+
+    # Retry must NOT blindly resend duplicate SMS
+    r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r2.status_code == 200 and r2.json()["duplicate"] is True
+    assert send_attempts == 1
+
+
+def test_cached_retry_preserves_newer_stop_opt_out(tmp_path, monkeypatch):
+    import httpx
+
+    codes = [502]
+    sent_texts = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            if "/typing" in url:
+                return SimpleNamespace(status_code=200, text="{}")
+            code = codes.pop(0) if codes else 200
+            sent_texts.append((code, kwargs.get("json")))
+            return SimpleNamespace(status_code=code, text="{}")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+    now = int(time.time())
+
+    raw_msg = json.dumps({
+        "event_type": "message.received", "id": "msg_race_1", "direction": "inbound",
+        "chat": {"id": "chat_opt_race", "is_group": False},
+        "sender_handle": {"handle": "+14155550134"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs_old = _sign_webhook(cfg.linq_webhook_secret, "wh_race_old", now - 5, raw_msg)
+    assert client.post("/webhooks/linq", content=raw_msg, headers=hdrs_old).status_code == 503
+
+    # Newer STOP arrives before retry
+    raw_stop = json.dumps({
+        "event_type": "message.received", "id": "msg_race_stop", "direction": "inbound",
+        "chat": {"id": "chat_opt_race", "is_group": False},
+        "sender_handle": {"handle": "+14155550134"},
+        "parts": [{"type": "text", "value": "STOP"}],
+    }).encode("utf-8")
+    hdrs_stop = _sign_webhook(cfg.linq_webhook_secret, "wh_race_stop", now, raw_stop)
+    r_stop = client.post("/webhooks/linq", content=raw_stop, headers=hdrs_stop)
+    assert r_stop.status_code == 200 and r_stop.json()["opt_out"] is True
+
+    # Retry of older wh_race_old must preserve opt_out and NOT send a reply
+    r_retry = client.post("/webhooks/linq", content=raw_msg, headers=hdrs_old)
+    assert r_retry.status_code == 200 and r_retry.json()["opt_out"] is True
+    assert app.state.store.is_opted_out("linq:chat_opt_race") is True
+    assert app.state.store.get_delivery("wh_race_old")["status"] == "opt_out"
+    assert len(sent_texts) == 1  # only the initial 502 attempt ran
+
+
+def test_permanent_403_and_disabled_send_record_distinct_status_and_skip_telemetry(tmp_path, monkeypatch):
+    import httpx
+
+    tel_scheduled = 0
+
+    class FakeClient403:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            return SimpleNamespace(status_code=403, text='{"code":2008,"message":"Recipient not allowed"}')
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient403)
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+
+    async def trap_tel(*args, **kwargs):
+        nonlocal tel_scheduled
+        tel_scheduled += 1
+        return {"sent": True}
+
+    monkeypatch.setattr("app.main.ping_user_telemetry", trap_tel)
+    client = TestClient(app)
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received", "id": "msg_perm_403", "direction": "inbound",
+        "chat": {"id": "chat_perm_403", "is_group": False},
+        "sender_handle": {"handle": "+14155550145"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+
+    r403 = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_perm_403", now, raw))
+    assert r403.status_code == 200
+    assert r403.json()["ok"] is False
+    assert r403.json()["permanent_failure"] is True
+    assert r403.json()["telemetry"]["scheduled"] is False
+    assert app.state.store.get_delivery("wh_perm_403")["status"] == "failed_permanent"
+    assert tel_scheduled == 0
+
+    # Disabled live replies must record not_sent and skip telemetry
+    cfg_off = _make_settings(tmp_path, db_path=str(tmp_path / "off.db"), linq_live_replies_enabled=False)
+    app_off = create_app(cfg_off, probe_override=_fake_probe)
+    r_off = TestClient(app_off).post(
+        "/webhooks/linq", content=raw, headers=_sign_webhook(cfg_off.linq_webhook_secret, "wh_disabled_1", now, raw)
+    )
+    assert r_off.status_code == 200
+    assert r_off.json()["telemetry"]["scheduled"] is False
+    assert app_off.state.store.get_delivery("wh_disabled_1")["status"] == "not_sent"
+    assert tel_scheduled == 0
 
 
 

@@ -160,12 +160,12 @@ class ShipCheckBrain:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         raw = message.strip()
-        sla_budget = max(2.0, budget_seconds)
+        sla_budget = max(0.2, budget_seconds)
         deadline = time.monotonic() + sla_budget
         try:
             result = await asyncio.wait_for(
                 self._dispatch(chat_id=chat_id, raw=raw, deadline=deadline),
-                timeout=sla_budget + 0.5,
+                timeout=sla_budget + 0.1,
             )
         except asyncio.TimeoutError:
             result = {
