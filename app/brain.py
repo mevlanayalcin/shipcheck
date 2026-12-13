@@ -252,7 +252,7 @@ class ShipCheckBrain:
             ),
             user_prompt=f"Live Linux sandbox audit telemetry:\n{json.dumps(compact_facts)}",
             fallback_text=fallback,
-            max_tokens=550,
+            max_tokens=900,
             temperature=0.2,
         )
         reply = neb["text"]
@@ -291,7 +291,7 @@ class ShipCheckBrain:
                 }
             ),
             fallback_text=fallback,
-            max_tokens=600,
+            max_tokens=900,
             temperature=0.2,
         )
         reply = neb["text"]
@@ -394,7 +394,7 @@ class ShipCheckBrain:
             ),
             user_prompt=json.dumps({"site_a": last_audit, "site_b": audit2}),
             fallback_text=fallback,
-            max_tokens=500,
+            max_tokens=850,
             temperature=0.2,
         )
         reply = neb["text"]
