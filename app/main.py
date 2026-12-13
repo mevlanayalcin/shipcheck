@@ -248,6 +248,22 @@ def create_app(
             )
             commands_title = "Audit Commands (Web Tester & Pending iMessage)"
 
+        if luxor.luxor_live_verified and cfg.linq_inbound_verified:
+            demo_title = "Real iPhone iMessage Demo (36s Video + Verified Receipts)"
+            demo_summary = (
+                "<div><strong>Physical iPhone &harr; Linq (+12055030508):</strong> verified end-to-end "
+                "(shared line allowlist-gated; Web Brain Tester above is open to all judges).</div>"
+                '<div style="margin-top:8px;">&bull; <strong>START</strong> &rarr; instant command guide (server brain <code>elapsed_ms: 1 ms</code>)</div>'
+                '<div>&bull; <strong>https://merryshipmas.com</strong> &rarr; Luxor Linux VM + Nebius <code>85/100</code> (<code>3.46s</code> brain)</div>'
+                '<div>&bull; <strong>FIX</strong> &rarr; Nebius <code>vercel.json</code> patch (<code>1.87s</code> brain)</div>'
+                '<div>&bull; <strong>https://stripe.com</strong> &rarr; Luxor Linux VM + Nebius <code>98/100</code> (<code>1.74s</code> brain)</div>'
+            )
+        else:
+            demo_title = "Product Walkthrough Clip (36s Recording)"
+            demo_summary = (
+                "<div>Pre-recorded walkthrough of the Web Brain Tester and sample audit flow. "
+                "Live channel badges above promote automatically once local environment checks complete.</div>"
+            )
         ujs_tag = (
             f'<script defer src="{html.escape(cfg.shipmas_ujs_src)}"></script>'
             if cfg.shipmas_ujs_src
@@ -275,6 +291,8 @@ def create_app(
             .replace("__LINQ_READY__", "true" if cfg.linq_phone_number else "false")
             .replace("__NEBIUS_MODEL__", html.escape(cfg.nebius_model_id))
             .replace("__SANDBOX_PILL__", html.escape(sandbox_pill))
+            .replace("__DEMO_TITLE__", html.escape(demo_title))
+            .replace("__DEMO_SUMMARY__", demo_summary)
             .replace("__UJS_SLOT__", ujs_tag)
         )
         return HTMLResponse(content=rendered, status_code=200)

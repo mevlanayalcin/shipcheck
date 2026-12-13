@@ -3772,8 +3772,8 @@ vm.runInContext(pageScript, vmCtx);
     assert "IFRAME_STORAGE_BLOCKED_OK" in proc.stdout
 
 
-def test_bare_compare_returns_usage_hint(tmp_path: Path, monkeypatch) -> None:
-    app = _make_test_app(tmp_path, monkeypatch)
+def test_bare_compare_returns_usage_hint(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
     with TestClient(app) as client:
         r_before = client.post("/api/brain", json={"session_id": "sess_cmp_hint_0001", "message": "COMPARE"})
         assert r_before.status_code == 200
@@ -3792,8 +3792,8 @@ def test_bare_compare_returns_usage_hint(tmp_path: Path, monkeypatch) -> None:
         assert "https://example.com" in ja["reply"]
 
 
-def test_demo_mp4_served_with_video_content_type(tmp_path: Path, monkeypatch) -> None:
-    app = _make_test_app(tmp_path, monkeypatch)
+def test_demo_mp4_served_with_video_content_type(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
     with TestClient(app) as client:
         r_get = client.get("/demo.mp4")
         assert r_get.status_code == 200
