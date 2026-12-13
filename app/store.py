@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from typing import Any
 
 from .redact import redact_pii
@@ -67,7 +68,8 @@ class Store:
                     status TEXT NOT NULL,
                     reply_text TEXT,
                     intent TEXT,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    lease_token TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -75,6 +77,7 @@ class Store:
                 "ALTER TABLE turns ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE chats ADD COLUMN opted_out INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE chats ADD COLUMN opted_out_at REAL NOT NULL DEFAULT 0",
+                "ALTER TABLE webhook_deliveries ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''",
             ):
                 try:
                     conn.execute(alter)
@@ -110,7 +113,7 @@ class Store:
             return None
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT webhook_id, status, reply_text, intent, updated_at FROM webhook_deliveries WHERE webhook_id = ?",
+                "SELECT webhook_id, status, reply_text, intent, updated_at, lease_token FROM webhook_deliveries WHERE webhook_id = ?",
                 (webhook_id,),
             ).fetchone()
         if not row:
@@ -121,6 +124,7 @@ class Store:
             "reply_text": row["reply_text"],
             "intent": row["intent"],
             "updated_at": row["updated_at"],
+            "lease_token": row["lease_token"],
         }
 
     def save_delivery(
@@ -131,32 +135,49 @@ class Store:
         reply_text: str | None = None,
         intent: str | None = None,
         updated_at: float | None = None,
-    ) -> None:
+        lease_token: str | None = None,
+    ) -> bool:
         if not webhook_id:
-            return
+            return False
         now_ts = time.time() if updated_at is None else float(updated_at)
         cutoff = now_ts - RETENTION_SECONDS
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(webhook_id) DO UPDATE SET
-                    status = excluded.status,
-                    reply_text = COALESCE(excluded.reply_text, webhook_deliveries.reply_text),
-                    intent = COALESCE(excluded.intent, webhook_deliveries.intent),
-                    updated_at = excluded.updated_at
-                """,
-                (webhook_id, status, reply_text, intent, now_ts),
-            )
+            if lease_token is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = ?,
+                        reply_text = COALESCE(?, reply_text),
+                        intent = COALESCE(?, intent),
+                        updated_at = ?
+                    WHERE webhook_id = ? AND lease_token = ?
+                    """,
+                    (status, reply_text, intent, now_ts, webhook_id, lease_token),
+                )
+                updated = cur.rowcount == 1
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(webhook_id) DO UPDATE SET
+                        status = excluded.status,
+                        reply_text = COALESCE(excluded.reply_text, webhook_deliveries.reply_text),
+                        intent = COALESCE(excluded.intent, webhook_deliveries.intent),
+                        updated_at = excluded.updated_at
+                    """,
+                    (webhook_id, status, reply_text, intent, now_ts),
+                )
+                updated = True
             conn.execute(
                 """
                 DELETE FROM webhook_deliveries
-                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending')
+                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending','failed_transient')
                   AND updated_at < ?
                 """,
                 (cutoff,),
             )
+            return updated
 
     def claim_delivery(
         self,
@@ -164,15 +185,16 @@ class Store:
         *,
         lease_sec: float = 30.0,
         now: float | None = None,
-    ) -> tuple[str, dict[str, Any] | None]:
+    ) -> tuple[str, dict[str, Any] | None, str]:
         """Atomically claim or reclaim a webhook delivery lease inside SQLite."""
         if not webhook_id:
-            return "terminal", None
+            return "terminal", None, ""
         now_ts = time.time() if now is None else float(now)
+        token = uuid.uuid4().hex
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT webhook_id, status, reply_text, intent, updated_at FROM webhook_deliveries WHERE webhook_id = ?",
+                "SELECT webhook_id, status, reply_text, intent, updated_at, lease_token FROM webhook_deliveries WHERE webhook_id = ?",
                 (webhook_id,),
             ).fetchone()
             prior = (
@@ -182,23 +204,25 @@ class Store:
                     "reply_text": row["reply_text"],
                     "intent": row["intent"],
                     "updated_at": row["updated_at"],
+                    "lease_token": row["lease_token"],
                 }
                 if row
                 else None
             )
             if prior and prior["status"] in TERMINAL_DELIVERY_STATUSES:
-                return "terminal", prior
+                return "terminal", prior, ""
             if prior and prior["status"] in {"in_flight", "pending_reply"} and (now_ts - prior["updated_at"]) < lease_sec:
-                return "in_flight", prior
+                return "in_flight", prior, ""
             conn.execute(
                 """
-                INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at)
-                VALUES (?, 'in_flight', NULL, NULL, ?)
+                INSERT INTO webhook_deliveries (webhook_id, status, reply_text, intent, updated_at, lease_token)
+                VALUES (?, 'in_flight', NULL, NULL, ?, ?)
                 ON CONFLICT(webhook_id) DO UPDATE SET
                     status = 'in_flight',
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    lease_token = excluded.lease_token
                 """,
-                (webhook_id, now_ts),
+                (webhook_id, now_ts, token),
             )
             conn.execute(
                 "INSERT OR IGNORE INTO processed_webhooks (webhook_id, created_at) VALUES (?, ?)",
@@ -211,20 +235,105 @@ class Store:
             conn.execute(
                 """
                 DELETE FROM webhook_deliveries
-                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending')
+                WHERE status IN ('delivered','ignored','opt_out','failed_permanent','not_sent','ambiguous_timeout','sending','failed_transient')
                   AND updated_at < ?
                 """,
                 (now_ts - RETENTION_SECONDS,),
             )
-            return "claimed", prior
+            return "claimed", prior, token
 
-    def clear_delivery_claim(self, webhook_id: str) -> None:
-        """Clear both webhook claim and delivery row on pre-reply crash."""
+    def clear_delivery_claim(self, webhook_id: str, *, lease_token: str | None = None) -> bool:
+        """Clear both webhook claim and delivery row on pre-reply crash (fenced by lease_token if provided)."""
         if not webhook_id:
-            return
+            return False
         with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM webhook_deliveries WHERE webhook_id = ?", (webhook_id,))
+            conn.execute("BEGIN IMMEDIATE")
+            if lease_token is not None:
+                cur = conn.execute(
+                    "DELETE FROM webhook_deliveries WHERE webhook_id = ? AND lease_token = ?",
+                    (webhook_id, lease_token),
+                )
+                if cur.rowcount != 1:
+                    return False
+            else:
+                conn.execute("DELETE FROM webhook_deliveries WHERE webhook_id = ?", (webhook_id,))
             conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+            return True
+
+    def release_delivery_transient(
+        self,
+        webhook_id: str,
+        *,
+        lease_token: str,
+        reply_text: str | None = None,
+        intent: str | None = None,
+    ) -> bool:
+        """Atomically record failed_transient and release processed_webhooks if lease_token still owns row."""
+        if not webhook_id or not lease_token:
+            return False
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE webhook_deliveries
+                SET status = 'failed_transient',
+                    reply_text = COALESCE(?, reply_text),
+                    intent = COALESCE(?, intent),
+                    updated_at = ?
+                WHERE webhook_id = ? AND lease_token = ?
+                """,
+                (reply_text, intent, now_ts, webhook_id, lease_token),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute("DELETE FROM processed_webhooks WHERE webhook_id = ?", (webhook_id,))
+            return True
+
+    def acquire_send_barrier(
+        self,
+        webhook_id: str,
+        *,
+        lease_token: str,
+        chat_key: str,
+        reply_text: str | None = None,
+        intent: str | None = None,
+    ) -> str:
+        """Atomically verify lease ownership and non-opt-out before transitioning to 'sending'."""
+        if not webhook_id or not lease_token:
+            return "lease_lost"
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            drow = conn.execute(
+                "SELECT lease_token FROM webhook_deliveries WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()
+            if not drow or drow["lease_token"] != lease_token:
+                return "lease_lost"
+            crow = conn.execute("SELECT opted_out FROM chats WHERE chat_id = ?", (chat_key,)).fetchone()
+            if crow and crow["opted_out"]:
+                conn.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = 'opt_out', updated_at = ?
+                    WHERE webhook_id = ? AND lease_token = ?
+                    """,
+                    (now_ts, webhook_id, lease_token),
+                )
+                return "opted_out"
+            conn.execute(
+                """
+                UPDATE webhook_deliveries
+                SET status = 'sending',
+                    reply_text = COALESCE(?, reply_text),
+                    intent = COALESCE(?, intent),
+                    updated_at = ?
+                WHERE webhook_id = ? AND lease_token = ?
+                """,
+                (reply_text, intent, now_ts, webhook_id, lease_token),
+            )
+            return "acquired"
 
     def is_opted_out(self, chat_id: str) -> bool:
         with self._lock, self._connect() as conn:

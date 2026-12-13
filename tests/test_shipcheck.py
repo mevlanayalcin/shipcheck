@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.6"
+    assert r_health.json()["version"] == "1.2.7"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -726,7 +726,8 @@ def test_compare_probe_exception_returns_compare_error(tmp_path):
     assert r2.status_code == 200
     j2 = r2.json()
     assert j2["intent"] == "compare_error"
-    assert "Compare sandbox error" in j2["reply"]
+    assert "URL probe failed" in j2["reply"]
+    assert "boom_compare_vm" not in j2["reply"]
 
 
 def test_linq_live_reply_mocked_200(tmp_path, monkeypatch):
@@ -815,9 +816,12 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
         "Executing sandbox check",
         "vm_duration_ms:",
         "iMessage Live Website",
+        "Text any URL",
+        "via iMessage webhook with zero login wall",
     ]
     for forbidden in forbidden_unconfigured:
         assert forbidden not in body, f"Found unverified claim in UI: {forbidden}"
+    assert "Paste any URL." in body
     assert "Probe Execution Receipt" in body
     assert "probe_duration_ms:" in body
     assert "Executing live URL probe" in body
@@ -827,6 +831,8 @@ def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path
 
     og = client.get("/og.svg").text
     assert "Luxor Linux Sandbox" not in og
+    assert "Text any URL" not in og
+    assert "Paste any URL." in og
     assert "Try Live Web Auditor" in og
 
     health = client.get("/api/health").json()
@@ -1125,7 +1131,7 @@ def test_webhook_enforces_end_to_end_15s_budget_across_typing_brain_and_send(tmp
     resp = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_budget_wall", now, raw))
     wall_elapsed = time.perf_counter() - t0
 
-    assert wall_elapsed < 2.1
+    assert wall_elapsed <= 1.75
     assert observed["typing_t"] < 1.0
     assert observed["brain_budget"] < 1.0
     assert observed["send_t"] < 0.9
@@ -1201,7 +1207,7 @@ def test_webhook_stale_lease_reclaimed_and_active_inflight_returns_503(tmp_path)
     now = int(time.time())
 
     # 1. Active in_flight claim (<30s) returns 503 instead of false 200 duplicate
-    state, _ = app.state.store.claim_delivery("wh_active_lease", lease_sec=30.0, now=float(now))
+    state, _, _ = app.state.store.claim_delivery("wh_active_lease", lease_sec=30.0, now=float(now))
     assert state == "claimed"
     raw_active = json.dumps({
         "event_type": "message.received", "id": "msg_act", "direction": "inbound",
@@ -1214,7 +1220,7 @@ def test_webhook_stale_lease_reclaimed_and_active_inflight_returns_503(tmp_path)
 
     # 2. Stale crashed claim (>=30s old) is reclaimed cleanly and processed
     stale_ts = time.time() - 45.0
-    st2, _ = app.state.store.claim_delivery("wh_stale_lease", lease_sec=30.0, now=stale_ts)
+    st2, _, _ = app.state.store.claim_delivery("wh_stale_lease", lease_sec=30.0, now=stale_ts)
     assert st2 == "claimed"
     raw_stale = json.dumps({
         "event_type": "message.received", "id": "msg_stale", "direction": "inbound",
@@ -1402,7 +1408,7 @@ def test_sending_state_persists_on_cancellation_and_never_reclaims_or_resends(tm
     assert app.state.store.get_delivery("wh_cancel_send_1")["status"] == "sending"
 
     # Even after >45s (past lease_sec=30s), 'sending' is terminal and never reclaimed or resent
-    st, _ = app.state.store.claim_delivery("wh_cancel_send_1", lease_sec=30.0, now=time.time() + 100.0)
+    st, _, _ = app.state.store.claim_delivery("wh_cancel_send_1", lease_sec=30.0, now=time.time() + 100.0)
     assert st == "terminal"
     r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
     assert r2.status_code == 200 and r2.json()["duplicate"] is True
@@ -1511,7 +1517,7 @@ def test_retention_prunes_only_old_terminal_rows_preserving_active_and_recent(tm
     store.save_delivery("wh_old_terminal", "delivered", updated_at=base_now - RETENTION_SECONDS - 3600.0)
 
     # Trigger pruning via claim_delivery at base_now
-    st, _ = store.claim_delivery("wh_trigger_prune", lease_sec=30.0, now=base_now)
+    st, _, _ = store.claim_delivery("wh_trigger_prune", lease_sec=30.0, now=base_now)
     assert st == "claimed"
 
     assert store.get_delivery("wh_recent_0") is not None
@@ -1540,6 +1546,235 @@ def test_ingress_body_bounded_by_absolute_deadline(tmp_path):
     code, body, dt = asyncio.run(run_slow_ingress())
     assert code == 503
     assert "reading request body" in body["detail"]
+    assert dt < 0.85
+
+
+def test_probe_timeout_sanitized_no_path_or_script_leak(tmp_path, monkeypatch):
+    import subprocess
+    from app import luxor_runner
+
+    def fake_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["/secret/python", "-c", "PROBE_SCRIPT_LEAK"], timeout=8.0)
+
+    monkeypatch.setattr("app.brain.normalize_and_validate_url", lambda u, resolve_dns=True: u)
+    monkeypatch.setattr("app.luxor_runner.subprocess.run", fake_timeout)
+
+    app = create_app(_make_settings(tmp_path, luxor_api_key=""))
+    client = TestClient(app)
+
+    r1 = client.post("/api/brain", json={"message": "https://example.com", "session_id": "sess_sanitize_probe_1"})
+    assert r1.status_code == 200
+    j1 = r1.json()
+    assert j1["intent"] == "audit_error"
+    assert "timed out" in j1["reply"].lower()
+    assert "/secret/python" not in j1["reply"]
+    assert "PROBE_SCRIPT" not in j1["reply"]
+
+    def fake_fail(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args=["/secret/python"],
+            returncode=1,
+            stdout="",
+            stderr="Traceback /home/secret/luxor_runner.py PROBE_SCRIPT failed",
+        )
+
+    monkeypatch.setattr("app.luxor_runner.subprocess.run", fake_fail)
+    r2 = client.post("/api/brain", json={"message": "https://example.org", "session_id": "sess_sanitize_probe_1"})
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["intent"] == "audit_error"
+    assert "URL probe failed" in j2["reply"]
+    assert "/home/secret" not in j2["reply"]
+    assert "Traceback" not in j2["reply"]
+
+
+def test_oversized_body_returns_413_on_webhook_and_brain(tmp_path):
+    import httpx
+
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+
+    async def run_oversized():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            # 1. Explicit Content-Length > 256KB on /webhooks/linq
+            big_wh = b"{" + b"a" * 263_000 + b"}"
+            r_wh_cl = await ac.post("/webhooks/linq", content=big_wh)
+
+            # 2. Chunked stream (no Content-Length) > 256KB on /webhooks/linq
+            async def wh_chunks():
+                for _ in range(17):
+                    yield b"x" * 16_384
+
+            r_wh_stream = await ac.post("/webhooks/linq", content=wh_chunks())
+
+            # 3. Explicit Content-Length > 64KB on /api/brain
+            big_br = b'{"session_id":"sess_oversized_0001","message":"' + b"m" * 66_000 + b'"}'
+            r_br_cl = await ac.post("/api/brain", content=big_br, headers={"content-type": "application/json"})
+
+            # 4. Chunked stream > 64KB on /api/brain
+            async def br_chunks():
+                for _ in range(5):
+                    yield b"y" * 16_384
+
+            r_br_stream = await ac.post("/api/brain", content=br_chunks(), headers={"content-type": "application/json"})
+            return r_wh_cl.status_code, r_wh_stream.status_code, r_br_cl.status_code, r_br_stream.status_code
+
+    codes = asyncio.run(run_oversized())
+    assert codes == (413, 413, 413, 413)
+
+
+def test_stale_worker_lease_fencing_blocks_overwrite(tmp_path):
+    from app.store import RETENTION_SECONDS, Store
+
+    store = Store(str(tmp_path / "fence.db"))
+    t0 = 1_800_000_000.0
+
+    st1, _, tok1 = store.claim_delivery("wh_fence_1", lease_sec=30.0, now=t0)
+    assert st1 == "claimed" and tok1
+
+    # Reclaim after lease expiry -> new lease_token tok2
+    st2, _, tok2 = store.claim_delivery("wh_fence_1", lease_sec=30.0, now=t0 + 45.0)
+    assert st2 == "claimed" and tok2 and tok2 != tok1
+
+    # Stale worker 1 cannot mutate or clear row
+    assert store.save_delivery("wh_fence_1", "delivered", reply_text="stale", lease_token=tok1) is False
+    assert store.release_delivery_transient("wh_fence_1", lease_token=tok1, reply_text="stale") is False
+    assert store.acquire_send_barrier("wh_fence_1", lease_token=tok1, chat_key="linq:c1") == "lease_lost"
+    assert store.clear_delivery_claim("wh_fence_1", lease_token=tok1) is False
+    assert store.get_delivery("wh_fence_1")["status"] == "in_flight"
+
+    # Active worker 2 advances cleanly and failed_transient prunes after 48h
+    assert store.acquire_send_barrier("wh_fence_1", lease_token=tok2, chat_key="linq:c1", reply_text="ok", intent="start") == "acquired"
+    assert store.get_delivery("wh_fence_1")["status"] == "sending"
+    assert store.release_delivery_transient("wh_fence_1", lease_token=tok2) is True
+    assert store.get_delivery("wh_fence_1")["status"] == "failed_transient"
+
+    # Verify failed_transient >48h is pruned by save_delivery / claim_delivery
+    store.save_delivery("wh_old_ft", "failed_transient", updated_at=t0 - RETENTION_SECONDS - 10.0)
+    store.claim_delivery("wh_prune_trigger", lease_sec=30.0, now=t0)
+    assert store.get_delivery("wh_old_ft") is None
+
+
+def test_atomic_send_barrier_blocks_concurrent_stop(tmp_path, monkeypatch):
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+
+    send_calls = 0
+
+    async def concurrent_stop_handle(*, chat_id, message, channel="web", budget_seconds=13.5):
+        # Simulate a concurrent STOP webhook opting this chat out before outbound send barrier
+        app.state.store.set_opted_out(chat_id, True, event_ts=time.time() + 10.0)
+        return {"reply": "Should not be texted", "intent": "audit", "elapsed_ms": 5}
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5, idempotency_key=None):
+        nonlocal send_calls
+        send_calls += 1
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False}
+
+    monkeypatch.setattr(app.state.brain, "handle_message", concurrent_stop_handle)
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_stop_race",
+        "direction": "inbound",
+        "chat": {"id": "chat_stop_race", "is_group": False},
+        "sender_handle": {"handle": "+14155550133"},
+        "parts": [{"type": "text", "value": "https://demo.example.com"}],
+    }).encode("utf-8")
+
+    r = client.post("/webhooks/linq", content=raw, headers=_sign_webhook(cfg.linq_webhook_secret, "wh_stop_race", now, raw))
+    assert r.status_code == 200
+    assert r.json()["opt_out"] is True
+    assert send_calls == 0
+    assert app.state.store.get_delivery("wh_stop_race")["status"] == "opt_out"
+
+
+def test_barrier_expiry_before_send_returns_503_failed_transient_not_ambiguous(tmp_path, monkeypatch):
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=True)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=1.15)
+    client = TestClient(app)
+
+    send_calls = 0
+    delay = 0.72
+
+    async def timed_handle(*, chat_id, message, channel="web", budget_seconds=13.5):
+        await asyncio.sleep(delay)
+        return {"reply": "Cached reply after pre-send expiry", "intent": "audit", "elapsed_ms": 10}
+
+    async def mock_send(settings, *, chat_id, to_handle, text, timeout_sec=3.5, idempotency_key=None):
+        nonlocal send_calls
+        send_calls += 1
+        return {"sent": True, "status_code": 200, "transient": False, "ambiguous": False}
+
+    monkeypatch.setattr(app.state.brain, "handle_message", timed_handle)
+    monkeypatch.setattr("app.main.send_reply", mock_send)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_pre_send_exp",
+        "direction": "inbound",
+        "chat": {"id": "chat_pre_send_exp", "is_group": False},
+        "sender_handle": {"handle": "+14155550144"},
+        "parts": [{"type": "text", "value": "https://demo.example.com"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_pre_send_exp", now, raw)
+
+    # First call finishes brain with < (MIN_SEND_WINDOW + FINALIZE_RESERVE) = 0.55s left -> 503 failed_transient, 0 sends
+    r1 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r1.status_code == 503
+    assert send_calls == 0
+    assert app.state.store.get_delivery("wh_pre_send_exp")["status"] == "failed_transient"
+
+    # Cached retry runs fast with full budget -> delivers cleanly once
+    delay = 0.0
+    r2 = client.post("/webhooks/linq", content=raw, headers=hdrs)
+    assert r2.status_code == 200
+    assert send_calls == 1
+    assert app.state.store.get_delivery("wh_pre_send_exp")["status"] == "delivered"
+
+
+def test_db_contention_under_deadline_returns_503_promptly(tmp_path):
+    import threading
+
+    cfg = _make_settings(tmp_path, linq_live_replies_enabled=False)
+    app = create_app(cfg, probe_override=_fake_probe, webhook_deadline_seconds=0.35)
+
+    now = int(time.time())
+    raw = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_db_lock",
+        "direction": "inbound",
+        "chat": {"id": "chat_db_lock", "is_group": False},
+        "sender_handle": {"handle": "+14155550155"},
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    hdrs = _sign_webhook(cfg.linq_webhook_secret, "wh_db_lock", now, raw)
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_db_lock():
+        with app.state.store._lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=2.0)
+
+    with TestClient(app) as client:
+        t = threading.Thread(target=hold_db_lock, daemon=True)
+        t.start()
+        assert lock_acquired.wait(timeout=1.0)
+        try:
+            t0 = time.perf_counter()
+            resp = client.post("/webhooks/linq", content=raw, headers=hdrs)
+            dt = time.perf_counter() - t0
+        finally:
+            release_lock.set()
+            t.join(timeout=2.0)
+
+    assert resp.status_code == 503
     assert dt < 0.85
 
 

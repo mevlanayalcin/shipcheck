@@ -254,8 +254,13 @@ class ShipCheckBrain:
         try:
             run = await self.luxor.audit(url)
         except Exception as exc:
+            msg = (
+                f"URL probe timed out for {url}. Please retry."
+                if "timed out" in str(exc).lower()
+                else f"URL probe failed for {url}. Please retry."
+            )
             return {
-                "reply": f"Sandbox audit error for {url}: {str(exc)[:140]}. Please retry.",
+                "reply": msg,
                 "audit": None,
                 "sandbox": None,
                 "nebius": None,
@@ -411,8 +416,13 @@ class ShipCheckBrain:
         try:
             run2 = await self.luxor.audit(url2)
         except Exception as exc:
+            msg = (
+                f"URL probe timed out for {url2}. Please retry."
+                if "timed out" in str(exc).lower()
+                else f"URL probe failed for {url2}. Please retry."
+            )
             return {
-                "reply": f"Compare sandbox error for {url2}: {str(exc)[:140]}. Please retry.",
+                "reply": msg,
                 "audit": last_audit,
                 "sandbox": None,
                 "nebius": None,

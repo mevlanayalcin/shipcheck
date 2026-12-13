@@ -170,6 +170,7 @@ redir = CountingRedirect()
 opener = build_opener(ProxyHandler({}), redir)
 req = Request(url, headers={"User-Agent": user_agent})
 
+probe_deadline = time.monotonic() + 6.5
 t0 = time.perf_counter()
 status_code = 0
 final_url = url
@@ -178,7 +179,8 @@ raw_body = b""
 fetch_err = None
 
 try:
-    with opener.open(req, timeout=5.5) as resp:
+    fetch_timeout = min(4.5, max(0.5, probe_deadline - time.monotonic()))
+    with opener.open(req, timeout=fetch_timeout) as resp:
         ttfb_ms = int((time.perf_counter() - t0) * 1000)
         status_code = getattr(resp, "status", 200)
         final_url = resp.geturl()
@@ -213,10 +215,11 @@ if fetch_err and status_code == 0:
 # TLS check
 pf = urlparse(final_url)
 tls_info = {"enabled": pf.scheme == "https", "days_remaining": None, "issuer": None, "error": None}
-if pf.scheme == "https" and pf.hostname:
+if pf.scheme == "https" and pf.hostname and time.monotonic() < probe_deadline - 0.5:
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((pf.hostname, pf.port or 443), timeout=3.0) as sock:
+        tls_timeout = min(2.0, max(0.4, probe_deadline - time.monotonic()))
+        with socket.create_connection((pf.hostname, pf.port or 443), timeout=tls_timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=pf.hostname) as ssock:
                 cert = ssock.getpeercert()
                 not_after = cert.get("notAfter")
@@ -262,10 +265,15 @@ checked_links = []
 broken_links = []
 seen = set()
 for href in parser.links:
+    if time.monotonic() >= probe_deadline - 0.3:
+        break
     if href.startswith(("#", "mailto:", "tel:", "javascript:", "sms:")):
         continue
-    abs_u = urljoin(final_url, href)
-    pu = urlparse(abs_u)
+    try:
+        abs_u = urljoin(final_url, href)
+        pu = urlparse(abs_u)
+    except ValueError:
+        continue
     if pu.scheme not in ("http", "https") or abs_u in seen:
         continue
     seen.add(abs_u)
@@ -274,7 +282,8 @@ for href in parser.links:
     try:
         lreq = Request(abs_u, method="HEAD", headers={"User-Agent": user_agent})
         link_opener = build_opener(ProxyHandler({}), CountingRedirect())
-        with link_opener.open(lreq, timeout=2.0) as lr:
+        link_timeout = min(1.5, max(0.3, probe_deadline - time.monotonic()))
+        with link_opener.open(lreq, timeout=link_timeout) as lr:
             code = getattr(lr, "status", 200)
     except HTTPError as le:
         code = le.code
@@ -378,16 +387,19 @@ def _run_probe_locally(
     b64_url = base64.b64encode(url.encode("utf-8")).decode("ascii")
     t0 = time.perf_counter()
     safe_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"}
-    proc = subprocess.run(
-        [sys.executable, "-c", PROBE_SCRIPT, b64_url, user_agent],
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec + 2,
-        env=safe_env,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", PROBE_SCRIPT, b64_url, user_agent],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec + 2,
+            env=safe_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("probe timed out") from exc
     dur = max(1, int((time.perf_counter() - t0) * 1000))
     if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(f"Probe failed (exit={proc.returncode}): {proc.stderr[:200]}")
+        raise RuntimeError("probe execution failed")
     return json.loads(proc.stdout.strip().splitlines()[-1]), dur, proc.returncode
 
 
@@ -468,8 +480,7 @@ class LuxorSandboxRunner:
                     return data, dur, exit_code, self._sandbox_id or "luxor-active"
                 if attempt == 0:
                     continue
-                stderr = getattr(res, "stderr_text", None) or getattr(res, "stderr", "")
-                raise RuntimeError(f"Luxor exec failed (exit={exit_code}): {str(stderr)[:200]}")
+                raise RuntimeError("luxor probe failed")
             except Exception:
                 if attempt == 0:
                     continue

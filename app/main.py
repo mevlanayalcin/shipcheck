@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 import re
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .brain import ShipCheckBrain
 from .config import Settings
@@ -37,8 +37,48 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.2.7"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
+MAX_WEBHOOK_BODY_BYTES = 262_144
+MAX_BRAIN_BODY_BYTES = 65_536
+MIN_SEND_WINDOW = 0.30
+FINALIZE_RESERVE = 0.25
+
+
+async def _read_body_limited(
+    request: Request,
+    *,
+    max_bytes: int,
+    deadline: float | None = None,
+) -> bytes:
+    """Read request body up to max_bytes, rejecting oversized payloads with HTTP 413."""
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw.strip()) > max_bytes:
+                raise HTTPException(status_code=413, detail="Payload too large")
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    stream = request.stream()
+    while True:
+        try:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.05:
+                    raise asyncio.TimeoutError()
+                chunk = await asyncio.wait_for(stream.__anext__(), timeout=rem)
+            else:
+                chunk = await stream.__anext__()
+        except StopAsyncIteration:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _resolve_commit_sha() -> str:
@@ -122,11 +162,15 @@ def create_app(
         sms_href = f"sms:{phone}?&body=START"
         if luxor.luxor_enabled:
             page_title = "ShipCheck — Instant Luxor Linux Sandbox Audit"
+            hero_lead = "Text any URL to ShipCheck or test live below." if cfg.linq_inbound_verified else "Paste any URL below."
             meta_desc = (
-                "Text any URL to ShipCheck or test live below. Runs real HTTP, TLS, security header, "
+                f"{hero_lead} Runs real HTTP, TLS, security header, "
                 "SEO, and link checks inside a Luxor Linux VM Sandbox, summarized by Nebius open models."
             )
-            og_desc = "Text any URL. Luxor Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall."
+            og_desc = (
+                f"{'Text any URL.' if cfg.linq_inbound_verified else 'Paste any URL.'} "
+                "Luxor Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall."
+            )
             runner_desc = "inside a Luxor Agent Cloud Linux VM sandbox"
             receipt_title = "Luxor Sandbox Receipt"
             sandbox_pill = "Luxor Linux Sandbox (Live)"
@@ -150,12 +194,16 @@ def create_app(
             url_cmd_desc = "Full live URL/TLS/header/SEO probe + score"
 
         if cfg.linq_inbound_verified:
+            hero_h1 = "Text any URL. Get a live site audit & exact fixes in ~8s."
+            hero_channel_copy = "straight inside iMessage or below with zero login wall."
             og_title = "ShipCheck — iMessage Live Website & App Auditor"
             linq_pill = "Linq iMessage (Live Verified)"
             sms_cta_text = "Text START on iMessage"
             linq_line_note = "(verified)"
             commands_title = "iMessage & Web Commands"
         else:
+            hero_h1 = "Paste any URL. Get a live site audit & exact fixes in ~8s."
+            hero_channel_copy = "right below with zero login wall (Linq iMessage webhook active — physical SMS pending)."
             og_title = "ShipCheck — Live Website & App Auditor (Web + Pending iMessage)"
             linq_pill = f"Linq Webhook Ready ({cfg.linq_line_mode.capitalize()} Line)"
             sms_cta_text = "Preview iMessage SMS Draft (Allowlist Required)"
@@ -171,6 +219,8 @@ def create_app(
         )
         rendered = (
             raw_html.replace("__PAGE_TITLE__", html.escape(page_title))
+            .replace("__HERO_H1__", html.escape(hero_h1))
+            .replace("__HERO_CHANNEL_COPY__", html.escape(hero_channel_copy))
             .replace("__META_DESC__", html.escape(meta_desc))
             .replace("__OG_TITLE__", html.escape(og_title))
             .replace("__OG_DESC__", html.escape(og_desc))
@@ -197,12 +247,13 @@ def create_app(
     async def og_image() -> Response:
         subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live URL Probe + Nebius AI."
         cta = "Text START on iMessage" if cfg.linq_inbound_verified else "Try Live Web Auditor"
+        headline = "Text any URL." if cfg.linq_inbound_verified else "Paste any URL."
         svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#0b0f17"/>
   <rect x="64" y="64" width="1072" height="502" rx="28" fill="#121826" stroke="#24304a" stroke-width="2"/>
   <circle cx="122" cy="130" r="10" fill="#22c55e"/>
   <text x="150" y="139" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="32" font-weight="700">ShipCheck</text>
-  <text x="108" y="250" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="60" font-weight="800">Text any URL.</text>
+  <text x="108" y="250" fill="#e6edf7" font-family="system-ui,sans-serif" font-size="60" font-weight="800">{headline}</text>
   <text x="108" y="325" fill="#93c5fd" font-family="system-ui,sans-serif" font-size="52" font-weight="700">{subtitle}</text>
   <text x="108" y="405" fill="#93a4bf" font-family="monospace" font-size="26">HTTP · TLS · Security Headers · SEO · Broken Links · Copy-Paste FIX</text>
   <rect x="108" y="455" width="340" height="54" rx="12" fill="#3b82f6"/>
@@ -246,8 +297,13 @@ def create_app(
         return JSONResponse({"turns": store.recent_turns(limit=5, chat_id=f"web:{sid}"), "scoped": True})
 
     @app.post("/api/brain")
-    async def api_brain(req: BrainRequest, request: Request) -> JSONResponse:
+    async def api_brain(request: Request) -> JSONResponse:
         _check_rate_limit(request)
+        raw_body = await _read_body_limited(request, max_bytes=MAX_BRAIN_BODY_BYTES)
+        try:
+            req = BrainRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=json.loads(exc.json()))
         chat_id = f"web:{req.session_id}"
         result = await brain.handle_message(chat_id=chat_id, message=req.message, channel="web")
         return JSONResponse(result)
@@ -286,7 +342,11 @@ def create_app(
             return await asyncio.wait_for(coro, timeout=limit)
 
         try:
-            raw_body = await _bounded(request.body())
+            raw_body = await _read_body_limited(
+                request,
+                max_bytes=MAX_WEBHOOK_BODY_BYTES,
+                deadline=e2e_deadline,
+            )
         except asyncio.TimeoutError:
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded reading request body")
 
@@ -306,7 +366,9 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
         try:
-            claim_state, prior = await _bounded(asyncio.to_thread(store.claim_delivery, webhook_id, lease_sec=30.0))
+            claim_state, prior, lease_token = await _bounded(
+                asyncio.to_thread(store.claim_delivery, webhook_id, lease_sec=30.0)
+            )
         except asyncio.TimeoutError:
             raise HTTPException(status_code=503, detail="Webhook deadline exceeded claiming delivery")
 
@@ -330,12 +392,20 @@ def create_app(
                 await _bounded(
                     asyncio.to_thread(store.set_opted_out, f"linq:{opt_out_chat}", True, event_ts=opt_ts)
                 )
-                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
+                saved = await _bounded(
+                    asyncio.to_thread(store.save_delivery, webhook_id, "opt_out", lease_token=lease_token)
+                )
+                if not saved:
+                    raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
                 return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
             inbound = parse_inbound_message(payload)
             if not inbound:
-                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "ignored"))
+                saved = await _bounded(
+                    asyncio.to_thread(store.save_delivery, webhook_id, "ignored", lease_token=lease_token)
+                )
+                if not saved:
+                    raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
                 return JSONResponse({"ok": True, "ignored": True})
 
             sender_handle = inbound.sender_handle
@@ -344,14 +414,18 @@ def create_app(
             is_cached_retry = bool(prior and prior.get("reply_text"))
             msg_ts = inbound.created_at_ts if inbound.created_at_ts is not None else float(wh_ts_int)
 
-            if store.is_opted_out(chat_key):
-                opted_at = store.get_opted_out_at(chat_key)
+            if await _bounded(asyncio.to_thread(store.is_opted_out, chat_key)):
+                opted_at = await _bounded(asyncio.to_thread(store.get_opted_out_at, chat_key))
                 if (not is_cached_retry) and inbound.text.strip().upper() == "START" and msg_ts > opted_at:
                     await _bounded(
                         asyncio.to_thread(store.set_opted_out, chat_key, False, event_ts=msg_ts)
                     )
                 else:
-                    await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
+                    saved = await _bounded(
+                        asyncio.to_thread(store.save_delivery, webhook_id, "opt_out", lease_token=lease_token)
+                    )
+                    if not saved:
+                        raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
                     return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
 
             if is_cached_retry:
@@ -394,18 +468,28 @@ def create_app(
                         reply_text = "Audit timed out under the 15s SLA. Try a lighter URL or retry in a moment."
                         intent = "timeout"
                         elapsed_ms = None
-                await _bounded(
+                saved = await _bounded(
                     asyncio.to_thread(
-                        store.save_delivery, webhook_id, "pending_reply", reply_text=reply_text, intent=intent
+                        store.save_delivery,
+                        webhook_id,
+                        "pending_reply",
+                        reply_text=reply_text,
+                        intent=intent,
+                        lease_token=lease_token,
                     )
                 )
+                if not saved:
+                    raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
                 reply_saved = True
 
-            if store.is_opted_out(chat_key):
-                await _bounded(asyncio.to_thread(store.save_delivery, webhook_id, "opt_out"))
-                return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
-
             if not cfg.linq_live_replies_enabled or not cfg.linq_api_key:
+                if await _bounded(asyncio.to_thread(store.is_opted_out, chat_key)):
+                    saved = await _bounded(
+                        asyncio.to_thread(store.save_delivery, webhook_id, "opt_out", lease_token=lease_token)
+                    )
+                    if not saved:
+                        raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
+                    return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
                 send_status = await send_reply(
                     cfg,
                     chat_id=inbound.chat_id,
@@ -413,11 +497,18 @@ def create_app(
                     text=reply_text,
                     timeout_sec=0.5,
                 )
-                await _bounded(
+                saved = await _bounded(
                     asyncio.to_thread(
-                        store.save_delivery, webhook_id, "not_sent", reply_text=reply_text, intent=intent
+                        store.save_delivery,
+                        webhook_id,
+                        "not_sent",
+                        reply_text=reply_text,
+                        intent=intent,
+                        lease_token=lease_token,
                     )
                 )
+                if not saved:
+                    raise HTTPException(status_code=503, detail="Webhook delivery lease lost")
                 return JSONResponse(
                     {
                         "ok": True,
@@ -429,22 +520,39 @@ def create_app(
                 )
 
             send_rem = e2e_deadline - time.monotonic()
-            if send_rem < 0.15:
-                await asyncio.to_thread(
-                    store.save_delivery, webhook_id, "failed_transient", reply_text=reply_text, intent=intent
+            if send_rem < (MIN_SEND_WINDOW + FINALIZE_RESERVE):
+                await _bounded(
+                    asyncio.to_thread(
+                        store.release_delivery_transient,
+                        webhook_id,
+                        lease_token=lease_token,
+                        reply_text=reply_text,
+                        intent=intent,
+                    ),
+                    cap=FINALIZE_RESERVE,
                 )
-                await asyncio.to_thread(store.release_webhook, webhook_id)
                 raise HTTPException(status_code=503, detail="Webhook deadline exhausted before outbound send")
 
-            await _bounded(
+            barrier = await _bounded(
                 asyncio.to_thread(
-                    store.save_delivery, webhook_id, "sending", reply_text=reply_text, intent=intent
-                )
+                    store.acquire_send_barrier,
+                    webhook_id,
+                    lease_token=lease_token,
+                    chat_key=chat_key,
+                    reply_text=reply_text,
+                    intent=intent,
+                ),
+                cap=FINALIZE_RESERVE,
             )
+            if barrier == "lease_lost":
+                raise HTTPException(status_code=503, detail="Webhook delivery lease lost before send")
+            if barrier == "opted_out":
+                return JSONResponse({"ok": True, "ignored": True, "opt_out": True})
+
             send_started = True
-            send_t = min(3.5, max(0.15, e2e_deadline - time.monotonic()))
+            send_t = min(3.5, max(MIN_SEND_WINDOW, (e2e_deadline - time.monotonic()) - FINALIZE_RESERVE))
             try:
-                send_status = await _bounded(
+                send_status = await asyncio.wait_for(
                     send_reply(
                         cfg,
                         chat_id=inbound.chat_id,
@@ -452,7 +560,7 @@ def create_app(
                         text=reply_text,
                         timeout_sec=send_t,
                     ),
-                    cap=send_t,
+                    timeout=send_t,
                 )
             except asyncio.TimeoutError:
                 send_status = {
@@ -464,17 +572,31 @@ def create_app(
                 }
 
             if send_status.get("transient"):
-                await asyncio.to_thread(
-                    store.save_delivery, webhook_id, "failed_transient", reply_text=reply_text, intent=intent
+                await _bounded(
+                    asyncio.to_thread(
+                        store.release_delivery_transient,
+                        webhook_id,
+                        lease_token=lease_token,
+                        reply_text=reply_text,
+                        intent=intent,
+                    ),
+                    cap=FINALIZE_RESERVE,
                 )
-                await asyncio.to_thread(store.release_webhook, webhook_id)
                 raise HTTPException(
                     status_code=503,
                     detail=f"Transient Linq outbound failure (status={send_status.get('status_code')})",
                 )
             if send_status.get("ambiguous"):
-                await asyncio.to_thread(
-                    store.save_delivery, webhook_id, "ambiguous_timeout", reply_text=reply_text, intent=intent
+                await _bounded(
+                    asyncio.to_thread(
+                        store.save_delivery,
+                        webhook_id,
+                        "ambiguous_timeout",
+                        reply_text=reply_text,
+                        intent=intent,
+                        lease_token=lease_token,
+                    ),
+                    cap=FINALIZE_RESERVE,
                 )
                 return JSONResponse(
                     {
@@ -487,8 +609,16 @@ def create_app(
                     }
                 )
             if not send_status.get("sent"):
-                await asyncio.to_thread(
-                    store.save_delivery, webhook_id, "failed_permanent", reply_text=reply_text, intent=intent
+                await _bounded(
+                    asyncio.to_thread(
+                        store.save_delivery,
+                        webhook_id,
+                        "failed_permanent",
+                        reply_text=reply_text,
+                        intent=intent,
+                        lease_token=lease_token,
+                    ),
+                    cap=FINALIZE_RESERVE,
                 )
                 return JSONResponse(
                     {
@@ -501,20 +631,58 @@ def create_app(
                     }
                 )
 
-            await asyncio.to_thread(
-                store.save_delivery, webhook_id, "delivered", reply_text=reply_text, intent=intent
+            await _bounded(
+                asyncio.to_thread(
+                    store.save_delivery,
+                    webhook_id,
+                    "delivered",
+                    reply_text=reply_text,
+                    intent=intent,
+                    lease_token=lease_token,
+                ),
+                cap=FINALIZE_RESERVE,
             )
         except HTTPException:
             raise
+        except asyncio.TimeoutError:
+            if not send_started:
+                try:
+                    if reply_saved:
+                        await asyncio.wait_for(
+                            asyncio.to_thread(
+                                store.release_delivery_transient,
+                                webhook_id,
+                                lease_token=lease_token,
+                                reply_text=reply_text,
+                                intent=intent,
+                            ),
+                            timeout=0.1,
+                        )
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.to_thread(
+                                store.clear_delivery_claim,
+                                webhook_id,
+                                lease_token=lease_token,
+                            ),
+                            timeout=0.1,
+                        )
+                except Exception:
+                    pass
+            raise HTTPException(status_code=503, detail="Webhook deadline exceeded")
         except (asyncio.CancelledError, Exception):
             if send_started:
                 # Outbound send may already have been accepted; keep terminal 'sending' state to avoid duplicate resend.
                 raise
             if reply_saved:
-                store.save_delivery(webhook_id, "failed_transient", reply_text=reply_text, intent=intent)
-                store.release_webhook(webhook_id)
+                store.release_delivery_transient(
+                    webhook_id,
+                    lease_token=lease_token,
+                    reply_text=reply_text,
+                    intent=intent,
+                )
             else:
-                store.clear_delivery_claim(webhook_id)
+                store.clear_delivery_claim(webhook_id, lease_token=lease_token)
             raise
 
         telemetry_status = _schedule_telemetry(sender_handle or chat_id_raw, intent)

@@ -9,7 +9,7 @@ Built for **Merry Shipmas 2026**:
 
 ## Current Live Deployment Status (`https://shipcheck.188-42-81-83.sslip.io`)
 
-- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.6`), `POST /api/brain` powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
+- **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 6 security headers, zero login wall), `GET /api/health` (`v1.2.7`), `POST /api/brain` powered by Nebius Token Factory (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), Linq Partner API v3 active webhook subscription (`331eaf69-e17b-4343-8905-efd97a04abdc` on shared line `+12055030508` with operator phone allowlisted as `+90•••3640`), and live signed webhook signature verification.
 - **Telemetry note:** The single counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from one synthetic verification identity (`probe_verify`), not a real inbound iMessage user.
 - **Pending operator action (honestly gated in `/api/health` and UI):**
   1. `LUXOR_API_KEY` via Luxor Cloud signup/OAuth (currently gated by Cloudflare Turnstile `#cf-turnstile` on `app.luxor.ai/auth/registration?event=merry-shipmas`) -> `luxor_configured=false` (`local_fallback` subprocess probe runs cleanly in the meantime).
@@ -18,11 +18,11 @@ Built for **Merry Shipmas 2026**:
 ## Architecture
 
 1. **Inbound (`POST /webhooks/linq` or `POST /api/brain`):**
-   - Verifies Standard Webhooks (`whsec_`, `webhook-id`, `webhook-timestamp`, `webhook-signature` with 300s replay guard).
-   - Uses lease-based SQLite delivery claims (`webhook_deliveries`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`) with 48h terminal-only retention, `2xx`-only delivery confirmation, explicit strictly newer `START` opt-in after `STOP`/`UNSUBSCRIBE`, a single 14.5s end-to-end webhook deadline, and decoupled background telemetry fired only on confirmed `2xx` sends.
+   - Enforces streamed body size limits (`256 KB` on `/webhooks/linq`, `64 KB` on `/api/brain`, returning HTTP `413` on oversized payloads) and verifies Standard Webhooks (`whsec_`, `webhook-id`, `webhook-timestamp`, `webhook-signature` with 300s replay guard).
+   - Uses lease-token-fenced SQLite delivery claims (`webhook_deliveries` with `lease_token`: `in_flight`, `pending_reply`, `sending`, `delivered`, `failed_transient`, `failed_permanent`, `not_sent`, `ambiguous_timeout`), atomic opt-out/send barrier (`acquire_send_barrier`), pre-send expiry guard (`MIN_SEND_WINDOW + FINALIZE_RESERVE = 0.55s`), `48h` retention including `failed_transient`, deadline-bounded DB operations returning HTTP `503` promptly on contention, and decoupled background telemetry fired only on confirmed `2xx` sends.
 2. **Sandboxed Probe (`app/luxor_runner.py`):**
    - Validates public URLs and blocks SSRF/private/metadata/non-web-port ranges with IP pinning on redirects.
-   - Executes a self-contained probe inside a **Luxor Agent Cloud Sandbox** Linux VM when `LUXOR_API_KEY` (`lx_`/`tk_`) is configured (`luxor_configured=true`), or falls back to a local Python subprocess with minimal sanitized environment (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`), measuring HTTP status, redirect chain, TTFB, TLS certificate expiry, 6 security headers, mobile/OG meta, login-wall heuristics, and broken links.
+   - Executes a self-contained probe (with internal `6.5s` `probe_deadline`, malformed-link `ValueError` guard, and sanitized error messages free of script/path leaks) inside a **Luxor Agent Cloud Sandbox** Linux VM when `LUXOR_API_KEY` (`lx_`/`tk_`) is configured (`luxor_configured=true`), or falls back to a local Python subprocess with minimal sanitized environment (`PATH` + `PYTHONNOUSERSITE=1`, no API keys inherited; `provider: local_fallback`), measuring HTTP status, redirect chain, TTFB, TLS certificate expiry, 6 security headers, mobile/OG meta, login-wall heuristics, and broken links.
 3. **Open-Model Synthesis (`app/nebius_client.py`):**
    - Calls `https://api.tokenfactory.nebius.com/v1` with `NEBIUS_MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017` to produce a crisp 3-line iMessage audit or tailored `FIX` / `COMPARE` patches under a strict `<15s` SLA.
    - Reports real `{ model, latencyMs, tokensPerSec }` telemetry on every live call.
