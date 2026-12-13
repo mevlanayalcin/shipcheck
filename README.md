@@ -11,7 +11,7 @@ Built for **Merry Shipmas 2026** (**All 3 Challenge Tracks Verified Live:** Phys
 
 - **Verified live:** Public HTTPS companion page (`HTTP/2 200`, 5 security headers including `Content-Security-Policy` with `frame-ancestors 'self' https://app.merryshipmas.com` — omitting legacy `X-Frame-Options: DENY` so Merry Shipmas's embedded test frame renders cleanly across all browsers — zero login wall), `GET /api/health` (`v1.2.23`, `"luxor_configured": true`, `"luxor_live_verified": true` once the running worker completes an `ok=True` VM audit, `"linq_inbound_verified": true`, `"linq_line_mode": "shared"`, `"linq_contact_allowlist_required": true`), `POST /api/brain` and Linq `POST /webhooks/linq` where `audit` and `COMPARE` URL probes execute inside a real **Luxor Agent Cloud Linux VM sandbox** (`provider: "luxor_sandbox"`, `simulated: false`, `probe_ok: true`, with clearly labeled `local_fallback` when the single-slot VM is busy, failing, or timed out) and `FIX` synthesizes copy-paste patches via **Nebius Token Factory** (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) over the last audit (`sandbox: null`), with client single-retry + friendly Retry button on transient gateway errors, storage-safe in-memory `sessionId` fallback for blocked third-party iframe `localStorage`, and plain-English `#audit-trust` provenance badge below the score.
 - **Physical iPhone iMessage Proof (`linq_inbound_verified=true`):** Allowlisted operator iPhone (`+90•••3640`) completed a full live round-trip to `+12055030508` over Linq Partner API v3 webhook subscription `331eaf69-e17b-4343-8905-efd97a04abdc` (`f0456b7d-...` `START`, `1ddd37f2-...` `merryshipmas.com` `85/100`, `0dd7376c-...` `FIX`, `e21f7a7a-...` `COMPARE`, `e0d12072-...` `stripe.com` `98/100` — all `status = 'delivered'`). Shared-line allowlist notice remains disclosed in `/api/health`, `GET /`, and `/og.svg` (public judges/testers use the zero-login-wall Web Brain Tester unless upgraded to a Dedicated line).
-- **Telemetry note:** One earlier counted `channel="linq"` telemetry event (`real_users: 1`, project `shipcheck-c20595`) came from a synthetic verification identity (`probe_verify`), NOT an organic inbound iMessage user, and is excluded from organic adoption counts.
+- **Telemetry note:** Current Merry Shipmas portal telemetry reports `real_users: 2` (`channel="linq"`, project `shipcheck-c20595`): `1` synthetic verification identity (`probe_verify`) plus `1` operator physical iPhone self-test (`+90•••3640` across turns 143–147). Both are non-external verification pings (`0` third-party organic `linq` users) and are disclosed in submission notes.
 
 ## Architecture
 
@@ -47,7 +47,7 @@ Built for **Merry Shipmas 2026** (**All 3 Challenge Tracks Verified Live:** Phys
 4. **Rollback:** Set `LINQ_INBOUND_VERIFIED=false` in your deployment `.env` and run `sudo systemctl restart shipcheck.service`.
 
 ### 3. Telemetry Hygiene
-- Keep the single synthetic `probe_verify` ping (`real_users: 1`) disclosed as non-organic (or request organizer removal/annotation) in every submission note.
+- Keep the current portal count (`real_users: 2` = `1` synthetic `probe_verify` ping + `1` operator iPhone self-test; `0` external organic `linq` users) disclosed honestly in every submission note.
 
 ## Local Run Command
 
