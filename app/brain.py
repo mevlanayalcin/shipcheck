@@ -14,17 +14,26 @@ from .store import Store
 
 WELCOME_REPLY = (
     "ShipCheck ready. Text any live URL (e.g. merryshipmas.com or stripe.com) "
-    "and I'll spin up a Linux sandbox audit in ~6s: status, TLS, security headers, SEO & broken links.\n"
+    "and I'll run a live URL probe audit in ~6s: status, TLS, security headers, SEO & broken links.\n"
     "After an audit, reply FIX for copy-paste patches, HEADERS/SSL/LINKS for details, or COMPARE <url2>."
 )
 
 HELP_REPLY = (
     "Commands:\n"
-    "• <url> — Live Linux sandbox audit + 0-100 score\n"
+    "• <url> — Live URL probe audit + 0-100 score\n"
     "• FIX — Exact config/HTML patches for your last audited site\n"
     "• COMPARE <url2> — Head-to-head comparison vs your last site\n"
     "• HEADERS | SSL | LINKS — Deep dive on your last audit"
 )
+
+_SEC_HEADER_SNIPPETS = {
+    "strict-transport-security": "Strict-Transport-Security: max-age=31536000; includeSubDomains",
+    "content-security-policy": "Content-Security-Policy: default-src 'self'",
+    "x-content-type-options": "X-Content-Type-Options: nosniff",
+    "x-frame-options": "X-Frame-Options: DENY",
+    "referrer-policy": "Referrer-Policy: strict-origin-when-cross-origin",
+    "permissions-policy": "Permissions-Policy: geolocation=(), microphone=(), camera=()",
+}
 
 
 def _deterministic_audit_summary(audit: dict[str, Any]) -> str:
@@ -50,9 +59,16 @@ def _deterministic_fix_summary(audit: dict[str, Any]) -> str:
     for idx, issue in enumerate(issues[:3], 1):
         code = issue.get("code", "")
         if code == "missing_security_headers":
-            lines.append(
-                f"{idx}. Add headers: Strict-Transport-Security: max-age=31536000; includeSubDomains and X-Content-Type-Options: nosniff"
-            )
+            sec = audit.get("security_headers") or {}
+            missing_snippets = [
+                _SEC_HEADER_SNIPPETS[k]
+                for k, present in sec.items()
+                if not present and k in _SEC_HEADER_SNIPPETS
+            ]
+            if missing_snippets:
+                lines.append(f"{idx}. Add headers: {', '.join(missing_snippets[:3])}")
+            else:
+                lines.append(f"{idx}. {issue.get('detail')}")
         elif code == "missing_viewport":
             lines.append(f'{idx}. Add <meta name="viewport" content="width=device-width, initial-scale=1">')
         elif code == "missing_meta_desc":
@@ -349,6 +365,20 @@ class ShipCheckBrain:
             }
         audit2 = run2["audit"]
         sandbox2 = run2["sandbox"]
+
+        if not audit2.get("ok"):
+            err_reply = (
+                f"Compare failed: {url2} was unreachable ({audit2.get('error', 'site unreachable')}). "
+                f"Keeping your previous audit ({last_audit.get('final_url')})."
+            )
+            self.store.save_chat_audit(chat_id, None, None, raw, err_reply)
+            return {
+                "reply": err_reply,
+                "audit": last_audit,
+                "sandbox": sandbox2,
+                "nebius": None,
+                "intent": "compare_unreachable",
+            }
 
         s1 = last_audit.get("score", 0)
         s2 = audit2.get("score", 0) if audit2.get("ok") else 0

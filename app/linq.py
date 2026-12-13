@@ -85,20 +85,24 @@ def _is_opt_out(text: str) -> bool:
 
 def extract_opt_out_chat_id(payload: dict[str, Any]) -> str | None:
     """Return chat_id if payload is an inbound opt-out keyword, else None."""
+    if not isinstance(payload, dict):
+        return None
     event_type = payload.get("event_type") or payload.get("event") or ""
     if event_type and event_type != "message.received":
         return None
     if "direction" in payload or "sender_handle" in payload:
         if payload.get("direction") != "inbound":
             return None
-        chat_id = str((payload.get("chat") or {}).get("id") or "")
+        chat = payload.get("chat") if isinstance(payload.get("chat"), dict) else {}
+        chat_id = str(chat.get("id") or payload.get("chat_id") or "")
         text = _extract_parts_text(payload.get("parts")) or str(payload.get("text") or "")
     else:
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         msg = data.get("message") if isinstance(data.get("message"), dict) else data
         if msg.get("is_from_me") is True or data.get("is_from_me") is True:
             return None
-        chat_id = str(data.get("chat_id") or (data.get("chat") or {}).get("id") or "")
+        nested_chat = data.get("chat") if isinstance(data.get("chat"), dict) else {}
+        chat_id = str(data.get("chat_id") or nested_chat.get("id") or "")
         text = _extract_parts_text(msg.get("parts")) or str(msg.get("text") or "")
     if chat_id and text.strip() and _is_opt_out(text):
         return chat_id
@@ -117,6 +121,8 @@ def _extract_parts_text(parts: list[dict[str, Any]] | None) -> str:
 
 def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
     """Parse Linq V2 (2026-02-03) or V1 webhook payloads, ignoring outbound echoes & opt-outs."""
+    if not isinstance(payload, dict):
+        return None
     event_type = payload.get("event_type") or payload.get("event") or ""
     if event_type and event_type != "message.received":
         return None
@@ -125,10 +131,13 @@ def parse_inbound_message(payload: dict[str, Any]) -> InboundMessage | None:
     if "direction" in payload or "sender_handle" in payload:
         if payload.get("direction") != "inbound":
             return None
-        chat = payload.get("chat") or {}
-        chat_id = str(chat.get("id") or "")
-        sender = payload.get("sender_handle") or {}
-        sender_handle = str(sender.get("handle") or sender.get("value") or "")
+        chat = payload.get("chat") if isinstance(payload.get("chat"), dict) else {}
+        chat_id = str(chat.get("id") or payload.get("chat_id") or "")
+        sender = payload.get("sender_handle")
+        if isinstance(sender, dict):
+            sender_handle = str(sender.get("handle") or sender.get("value") or "")
+        else:
+            sender_handle = str(sender or "")
         text = _extract_parts_text(payload.get("parts")) or str(payload.get("text") or "")
         msg_id = str(payload.get("id") or "")
     else:

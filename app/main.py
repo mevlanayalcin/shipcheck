@@ -36,7 +36,7 @@ from .telemetry import ping_user_telemetry
 load_dotenv()
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 SESSION_ID_RE = r"^[A-Za-z0-9_-]{16,120}$"
 
 
@@ -117,25 +117,65 @@ def create_app(
         phone = cfg.linq_phone_number or "+10000000000"
         phone_display = cfg.linq_phone_number or "Sandbox activating soon — use Web Tester below"
         sms_href = f"sms:{phone}?&body=START"
+        if luxor.luxor_enabled:
+            page_title = "ShipCheck — Instant Luxor Linux Sandbox Audit"
+            meta_desc = (
+                "Text any URL to ShipCheck or test live below. Runs real HTTP, TLS, security header, "
+                "SEO, and link checks inside a Luxor Linux VM Sandbox, summarized by Nebius open models."
+            )
+            og_desc = "Text any URL. Luxor Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall."
+            runner_desc = "inside a Luxor Agent Cloud Linux VM sandbox"
+            receipt_title = "Luxor Sandbox Receipt"
+            sandbox_pill = "Luxor Linux Sandbox (Live)"
+        else:
+            page_title = "ShipCheck — Instant Live Website & App Auditor"
+            meta_desc = (
+                "Test any URL live below for HTTP status, TTFB, TLS expiry, security headers, SEO, and "
+                "broken links, summarized into concrete fixes by Nebius open models."
+            )
+            og_desc = "Instant live URL audit (HTTP, TLS, headers, SEO, broken links) + exact fixes in under 10 seconds. Zero login wall."
+            runner_desc = "using a local subprocess URL & TLS probe (Luxor Cloud VM pending OAuth)"
+            receipt_title = "Probe Execution Receipt"
+            sandbox_pill = "Local URL Probe (Luxor Pending)"
+
+        if cfg.linq_inbound_verified:
+            linq_pill = "Linq iMessage (Live Verified)"
+            sms_cta_text = "Text START on iMessage"
+            linq_line_note = f"Line: {phone_display} (verified)"
+        else:
+            linq_pill = f"Linq Webhook Ready ({cfg.linq_line_mode.capitalize()} Line)"
+            sms_cta_text = "Preview iMessage SMS Draft (Allowlist Required)"
+            linq_line_note = (
+                f"Line: {phone_display} ({cfg.linq_line_mode} line — allowlist + physical SMS pending; use Web Tester below)"
+            )
+
         ujs_tag = (
             f'<script defer src="{html.escape(cfg.shipmas_ujs_src)}"></script>'
             if cfg.shipmas_ujs_src
             else "<!-- merryshipmas /u.js slot -->"
         )
         rendered = (
-            raw_html.replace("__SMS_HREF__", html.escape(sms_href))
+            raw_html.replace("__PAGE_TITLE__", html.escape(page_title))
+            .replace("__META_DESC__", html.escape(meta_desc))
+            .replace("__OG_DESC__", html.escape(og_desc))
+            .replace("__RUNNER_DESC__", html.escape(runner_desc))
+            .replace("__RECEIPT_TITLE__", html.escape(receipt_title))
+            .replace("__LINQ_PILL__", html.escape(linq_pill))
+            .replace("__SMS_CTA_TEXT__", html.escape(sms_cta_text))
+            .replace("__LINQ_LINE_NOTE__", html.escape(linq_line_note))
+            .replace("__SMS_HREF__", html.escape(sms_href))
             .replace("__LINQ_PHONE__", html.escape(phone_display))
             .replace("__LINQ_READY__", "true" if cfg.linq_phone_number else "false")
             .replace("__NEBIUS_MODEL__", html.escape(cfg.nebius_model_id))
-            .replace("__SANDBOX_PILL__", "Luxor Linux Sandbox (Live)" if luxor.luxor_enabled else "Sandbox Probe (Local Fallback)")
+            .replace("__SANDBOX_PILL__", html.escape(sandbox_pill))
             .replace("__UJS_SLOT__", ujs_tag)
         )
         return HTMLResponse(content=rendered, status_code=200)
 
     @app.api_route("/og.svg", methods=["GET", "HEAD"])
     async def og_image() -> Response:
-        subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live Site Auditor + Nebius AI."
-        cta = "Text START on iMessage" if cfg.linq_live_replies_enabled else "Try Live Web Auditor"
+        subtitle = "Luxor Linux Sandbox + Nebius AI." if luxor.luxor_enabled else "Live URL Probe + Nebius AI."
+        cta = "Text START on iMessage" if cfg.linq_inbound_verified else "Try Live Web Auditor"
         svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#0b0f17"/>
   <rect x="64" y="64" width="1072" height="502" rx="28" fill="#121826" stroke="#24304a" stroke-width="2"/>
@@ -162,6 +202,9 @@ def create_app(
                     "linq_configured": bool(cfg.linq_api_key and cfg.linq_webhook_secret),
                     "linq_phone_configured": bool(cfg.linq_phone_number),
                     "linq_live_replies": cfg.linq_live_replies_enabled,
+                    "linq_line_mode": cfg.linq_line_mode,
+                    "linq_inbound_verified": cfg.linq_inbound_verified,
+                    "linq_contact_allowlist_required": cfg.linq_line_mode == "shared",
                     "luxor_configured": luxor.luxor_enabled,
                     "luxor_sandbox_id": luxor.current_sandbox_id,
                     "nebius_configured": bool(cfg.nebius_api_key),
@@ -200,6 +243,8 @@ def create_app(
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON payload must be an object")
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload")
 

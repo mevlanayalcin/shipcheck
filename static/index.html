@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ShipCheck — Text Any URL for an Instant Linux Sandbox Audit</title>
-  <meta name="description" content="Text any URL to ShipCheck over iMessage or test live below. Runs real HTTP, TLS, security header, SEO, and link checks inside a Luxor Linux VM Sandbox, summarized by Nebius open models." />
-  <meta property="og:title" content="ShipCheck — iMessage Live Website & App Auditor" />
-  <meta property="og:description" content="Text any URL. Real Linux sandbox audit + exact fixes in under 10 seconds. Zero login wall." />
+  <title>__PAGE_TITLE__</title>
+  <meta name="description" content="__META_DESC__" />
+  <meta property="og:title" content="ShipCheck — iMessage Live Website &amp; App Auditor" />
+  <meta property="og:description" content="__OG_DESC__" />
   <meta property="og:image" content="https://shipcheck.188-42-81-83.sslip.io/og.svg" />
   <style>
     :root {
@@ -110,7 +110,7 @@
     <div class="topbar">
       <div class="brand"><span class="dot"></span> ShipCheck</div>
       <div class="pills">
-        <span class="pill">Linq iMessage</span>
+        <span class="pill">__LINQ_PILL__</span>
         <span class="pill">__SANDBOX_PILL__</span>
         <span class="pill">Nebius: __NEBIUS_MODEL__</span>
       </div>
@@ -120,13 +120,13 @@
       <h1>Text any URL. Get a live site audit &amp; exact fixes in ~8s.</h1>
       <p class="sub">
         Built for builders shipping fast: ShipCheck inspects HTTP status, TTFB, TLS certificate expiry,
-        6 security headers, mobile/OG meta, and broken links inside an isolated sandbox runner (Luxor Agent Cloud VM when active, or local sandbox fallback),
-        then distills exact patches via Nebius Token Factory straight inside iMessage or below with zero login wall.
+        6 security headers, mobile/OG meta, and broken links __RUNNER_DESC__,
+        then distills exact patches via Nebius Token Factory right below or via iMessage webhook with zero login wall.
       </p>
       <div class="cta-row">
-        <a id="sms-cta" class="btn btn-primary" href="__SMS_HREF__">Text START on iMessage</a>
+        <a id="sms-cta" class="btn btn-primary" href="__SMS_HREF__">__SMS_CTA_TEXT__</a>
         <button class="btn btn-secondary" type="button" onclick="runSample('https://merryshipmas.com')">Try Sample Audit</button>
-        <span class="phone-note">Line: <strong id="linq-phone">__LINQ_PHONE__</strong></span>
+        <span class="phone-note" id="linq-line-note">__LINQ_LINE_NOTE__ (<strong id="linq-phone">__LINQ_PHONE__</strong>)</span>
       </div>
     </section>
 
@@ -158,7 +158,7 @@
               <div>mode: <span id="nb-mode">waiting</span></div>
             </div>
             <div class="badge-card" id="luxor-badge">
-              <div class="badge-title">Luxor Sandbox Receipt</div>
+              <div class="badge-title">__RECEIPT_TITLE__</div>
               <div>provider: <span id="lx-prov">-</span></div>
               <div>sandbox_id: <span id="lx-id">-</span></div>
               <div>vm_duration_ms: <span id="lx-dur">-</span> | exit_code: <span id="lx-exit">-</span></div>
@@ -332,11 +332,14 @@
         const c = h.components || {};
         const box = document.getElementById("health-box");
         box.textContent = "";
+        const linqStatus = c.linq_inbound_verified
+          ? "live iMessage verified"
+          : (c.linq_configured ? `webhook ready (${c.linq_line_mode || "shared"} line — physical SMS pending)` : "unconfigured");
         const rows = [
           ["service: ", h.ok ? "ok" : "down", ` (${h.uptime_s}s)`],
           ["nebius: ", c.nebius_configured ? "live" : "mock", ` (${c.nebius_model})`],
-          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback", ""],
-          ["linq: ", c.linq_live_replies ? "live iMessage" : "webhook ready", ""],
+          ["luxor: ", c.luxor_configured ? "live VM" : "local fallback (OAuth pending)", ""],
+          ["linq: ", linqStatus, c.linq_contact_allowlist_required ? " (allowlist required)" : ""],
         ];
         for (const [label, strongText, suffix] of rows) {
           const div = document.createElement("div");

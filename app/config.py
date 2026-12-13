@@ -33,6 +33,8 @@ class Settings:
     shipmas_telemetry_project: str
     shipmas_ujs_src: str
     rate_limit_per_min: int = 20
+    linq_line_mode: str = "shared"
+    linq_inbound_verified: bool = False
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
@@ -66,6 +68,9 @@ class Settings:
             shipmas_telemetry_project=src.get("SHIPMAS_TELEMETRY_PROJECT", "shipcheck-c20595").strip(),
             shipmas_ujs_src=src.get("SHIPMAS_UJS_SRC", "").strip(),
             rate_limit_per_min=int(src.get("RATE_LIMIT_PER_MIN", "20")),
+            linq_line_mode=src.get("LINQ_LINE_MODE", "shared").strip() or "shared",
+            linq_inbound_verified=src.get("LINQ_INBOUND_VERIFIED", "false").strip().lower()
+            in {"1", "true", "yes", "on"},
         )
 
 

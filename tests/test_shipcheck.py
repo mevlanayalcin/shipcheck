@@ -147,7 +147,7 @@ def test_companion_endpoints_and_conversation_flow(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["ok"] is True
-    assert r_health.json()["version"] == "1.2.1"
+    assert r_health.json()["version"] == "1.2.2"
 
     # 3. Realistic multi-turn flow: START -> URL -> FIX -> COMPARE -> HEADERS
     r1 = client.post("/api/brain", json={"message": "START", "session_id": "sess_test_000001"})
@@ -769,6 +769,119 @@ def test_luxor_enabled_flags_and_honest_welcome_copy(tmp_path):
     app_luxor = create_app(_make_settings(tmp_path, luxor_api_key="lx_live_token"), probe_override=_fake_probe)
     r_luxor = TestClient(app_luxor).post("/api/brain", json={"message": "START", "session_id": "sess_copy_luxor1"})
     assert "Luxor Linux VM sandbox" in r_luxor.json()["reply"]
+
+
+def test_unconfigured_luxor_and_unverified_linq_have_no_false_ui_claims(tmp_path):
+    app = create_app(
+        _make_settings(tmp_path, luxor_api_key="", linq_inbound_verified=False, linq_line_mode="shared"),
+        probe_override=_fake_probe,
+    )
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    body = home.text
+    for forbidden in ["Luxor Linux VM", "Real Linux sandbox", "isolated sandbox", "Luxor Sandbox Receipt"]:
+        assert forbidden not in body, f"Found unverified claim in UI: {forbidden}"
+    assert "Probe Execution Receipt" in body
+    assert "shared line" in body.lower()
+    assert "Preview iMessage SMS Draft" in body
+
+    og = client.get("/og.svg").text
+    assert "Luxor Linux Sandbox" not in og
+    assert "Try Live Web Auditor" in og
+
+    health = client.get("/api/health").json()
+    assert health["components"]["linq_inbound_verified"] is False
+    assert health["components"]["linq_line_mode"] == "shared"
+    assert health["components"]["linq_contact_allowlist_required"] is True
+
+    app_live = create_app(
+        _make_settings(tmp_path, db_path=str(tmp_path / "live.db"), luxor_api_key="lx_live", linq_inbound_verified=True, linq_line_mode="dedicated"),
+        probe_override=_fake_probe,
+    )
+    live_client = TestClient(app_live)
+    assert "Luxor Sandbox Receipt" in live_client.get("/").text
+    assert "Text START on iMessage" in live_client.get("/").text
+    assert "Text START on iMessage" in live_client.get("/og.svg").text
+
+
+def test_compare_unreachable_preserves_previous_audit(tmp_path):
+    app = create_app(_make_settings(tmp_path), probe_override=_fake_probe)
+    client = TestClient(app)
+
+    r1 = client.post("/api/brain", json={"message": "https://demo.example.com", "session_id": "sess_cmp_unreach1"})
+    assert r1.status_code == 200 and r1.json()["intent"] == "audit"
+
+    r2 = client.post("/api/brain", json={"message": "COMPARE https://broken.example.com", "session_id": "sess_cmp_unreach1"})
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["intent"] == "compare_unreachable"
+    assert j2["nebius"] is None
+    assert j2["audit"]["final_url"] == "https://demo.example.com/"
+    assert "Keeping your previous audit" in j2["reply"]
+
+    # Previous audit must remain intact for follow-up FIX command
+    r3 = client.post("/api/brain", json={"message": "FIX", "session_id": "sess_cmp_unreach1"})
+    assert r3.status_code == 200 and r3.json()["intent"] == "fix"
+
+
+def test_deterministic_fix_summary_only_recommends_missing_headers():
+    from app.brain import _deterministic_fix_summary
+
+    audit = {
+        "ok": True,
+        "final_url": "https://merryshipmas.com",
+        "score": 85,
+        "security_headers": {
+            "strict-transport-security": True,
+            "content-security-policy": False,
+            "x-content-type-options": False,
+            "x-frame-options": False,
+            "referrer-policy": False,
+            "permissions-policy": False,
+        },
+        "issues": [
+            {"severity": "med", "code": "missing_security_headers", "detail": "Missing 5/6 security headers"},
+        ],
+    }
+    summary = _deterministic_fix_summary(audit)
+    assert "Content-Security-Policy" in summary
+    assert "X-Content-Type-Options" in summary
+    assert "Strict-Transport-Security" not in summary
+
+
+def test_webhook_rejects_non_object_json_and_handles_string_sender(tmp_path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, probe_override=_fake_probe)
+    client = TestClient(app)
+    now = int(time.time())
+
+    arr_raw = b"[1, 2, 3]"
+    resp_arr = client.post(
+        "/webhooks/linq",
+        content=arr_raw,
+        headers=_sign_webhook(cfg.linq_webhook_secret, "wh_arr_1", now, arr_raw),
+    )
+    assert resp_arr.status_code == 400
+    assert app.state.store.mark_webhook_once("wh_arr_1") is True
+
+    str_sender = json.dumps({
+        "event_type": "message.received",
+        "id": "msg_str_sender",
+        "direction": "inbound",
+        "chat": {"id": "chat_str_sender", "is_group": False},
+        "sender_handle": "+14155550155",
+        "parts": [{"type": "text", "value": "START"}],
+    }).encode("utf-8")
+    resp_ok = client.post(
+        "/webhooks/linq",
+        content=str_sender,
+        headers=_sign_webhook(cfg.linq_webhook_secret, "wh_str_sender_1", now, str_sender),
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["intent"] == "start"
+
 
 
 
