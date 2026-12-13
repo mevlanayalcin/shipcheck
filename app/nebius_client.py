@@ -60,6 +60,7 @@ class NebiusClient:
                     ],
                     max_tokens=max_tokens,
                     temperature=temperature,
+                    extra_body={"chat_template_kwargs": {"thinking": False}},
                 ),
                 timeout=self.settings.nebius_timeout_seconds + 0.5,
             )

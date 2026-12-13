@@ -250,9 +250,9 @@ class ShipCheckBrain:
                 "Line 2: Top 2-3 highest-impact issues with concrete numbers. "
                 "Line 3: 'Reply FIX for exact patches or COMPARE <url2>.'"
             ),
-            user_prompt=f"Live Linux sandbox audit telemetry:\n{json.dumps(compact_facts)}",
+            user_prompt=f"Site audit telemetry:\n{json.dumps(compact_facts)}",
             fallback_text=fallback,
-            max_tokens=900,
+            max_tokens=400,
             temperature=0.2,
         )
         reply = neb["text"]
@@ -276,10 +276,13 @@ class ShipCheckBrain:
             }
 
         fallback = _deterministic_fix_summary(last_audit)
+        sec_headers = last_audit.get("security_headers") or {}
+        missing_sec = [k for k, v in sec_headers.items() if not v]
         neb = await self.nebius.complete(
             system_prompt=(
                 "You are ShipCheck. Give 2-3 ultra-concrete copy-paste fixes (exact HTTP headers, HTML meta tags, or Nginx/Caddy snippets) "
-                "for the audited site below. Plain text suitable for iMessage, under 500 chars."
+                "ONLY for actual missing/broken items (never recommend headers that are false-absent / already true). "
+                "Plain text suitable for iMessage, under 500 chars."
             ),
             user_prompt=json.dumps(
                 {
@@ -287,11 +290,12 @@ class ShipCheckBrain:
                     "server": last_audit.get("server"),
                     "score": last_audit.get("score"),
                     "issues": last_audit.get("issues"),
-                    "security_headers": last_audit.get("security_headers"),
+                    "missing_security_headers": missing_sec,
+                    "security_headers": sec_headers,
                 }
             ),
             fallback_text=fallback,
-            max_tokens=900,
+            max_tokens=400,
             temperature=0.2,
         )
         reply = neb["text"]
@@ -394,7 +398,7 @@ class ShipCheckBrain:
             ),
             user_prompt=json.dumps({"site_a": last_audit, "site_b": audit2}),
             fallback_text=fallback,
-            max_tokens=850,
+            max_tokens=400,
             temperature=0.2,
         )
         reply = neb["text"]
