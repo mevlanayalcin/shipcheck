@@ -30,6 +30,7 @@ class Settings:
     shipmas_telemetry_url: str
     shipmas_telemetry_key: str
     shipmas_telemetry_salt: str
+    shipmas_telemetry_project: str
     shipmas_ujs_src: str
 
     @classmethod
@@ -61,6 +62,7 @@ class Settings:
             shipmas_telemetry_url=src.get("SHIPMAS_TELEMETRY_URL", "").strip(),
             shipmas_telemetry_key=src.get("SHIPMAS_TELEMETRY_KEY", "").strip(),
             shipmas_telemetry_salt=src.get("SHIPMAS_TELEMETRY_SALT", "shipcheck-salt").strip(),
+            shipmas_telemetry_project=src.get("SHIPMAS_TELEMETRY_PROJECT", "shipcheck-c20595").strip(),
             shipmas_ujs_src=src.get("SHIPMAS_UJS_SRC", "").strip(),
         )
 

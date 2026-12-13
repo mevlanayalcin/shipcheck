@@ -40,6 +40,7 @@ def _make_settings(tmp_path, **overrides) -> Settings:
         "shipmas_telemetry_url": "",
         "shipmas_telemetry_key": "",
         "shipmas_telemetry_salt": "test-salt",
+        "shipmas_telemetry_project": "shipcheck-c20595",
         "shipmas_ujs_src": "",
     }
     base.update(overrides)

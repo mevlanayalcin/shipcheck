@@ -21,11 +21,13 @@ async def ping_user_telemetry(
     event: str = "message",
 ) -> dict[str, Any]:
     """Hash sender server-side and send telemetry when Merry Shipmas ingest is configured."""
-    hashed = hash_person_id(raw_sender_id, settings.shipmas_telemetry_salt)
+    project_id = settings.shipmas_telemetry_project or "shipcheck-c20595"
+    secret = settings.shipmas_telemetry_key or settings.shipmas_telemetry_salt
+    hashed = hash_person_id(f"{project_id}:{channel}:{raw_sender_id.strip()}", secret)
     payload = {
-        "hashed_person_id": hashed,
+        "project_id": project_id,
         "channel": channel,
-        "event": event,
+        "hashed_person_id": hashed,
     }
     if not settings.shipmas_telemetry_url or not settings.shipmas_telemetry_key:
         return {"sent": False, "reason": "unconfigured", "payload": payload}
@@ -36,8 +38,7 @@ async def ping_user_telemetry(
                 settings.shipmas_telemetry_url,
                 json=payload,
                 headers={
-                    "Authorization": f"Bearer {settings.shipmas_telemetry_key}",
-                    "X-Ingest-Key": settings.shipmas_telemetry_key,
+                    "X-MS-Ingest-Key": settings.shipmas_telemetry_key,
                     "Content-Type": "application/json",
                 },
             )
